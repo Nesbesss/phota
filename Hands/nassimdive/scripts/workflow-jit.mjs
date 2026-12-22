@@ -1,0 +1,301 @@
+﻿import {createHash,randomUUID} from 'node:crypto'
+import {lstatSync,mkdirSync,readFileSync,renameSync,unlinkSync,writeFileSync} from 'node:fs'
+import {dirname} from 'node:path'
+
+// Bounded promotion cache, process-local unless a caller names a store file.
+// Never retain the source macro or metadata.
+const cache=new Map(), capacity=128, maxStoreBytes=2*1024*1024
+const fromDisk=new Set() // IDs loaded from a store and not verified again in this process.
+const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
+const volatile=new Set(['verified','ok','params','values','timestamp','promoteAfter'])
+const key=meta=>digest(Object.entries(meta).filter(([k])=>!volatile.has(k)).sort())
+function remember(id,entry) {
+  cache.set(id,entry)
+  if(cache.size<=capacity) return
+  const oldest=cache.keys().next().value
+  cache.delete(oldest)
+  fromDisk.delete(oldest)
+}
+const commit=/\b(?:place[\s-]+(?:an?[\s-]+)?order|buy|purchase|pay|confirm[\s-]+order|send|delete|remove|purge|transfer|submit|checkout|check[\s-]+out|publish|withdraw|donate|charge|authorize|erase|destroy|uninstall|post|share)\b|\u{1f5d1}/iu
+export const isCommit=name=>commit.test(String(name??'').normalize('NFKC').replace(/\p{Cf}/gu,''))
+// Reading a commit label is safe. Only a click can commit.
+const reads=new Set(['assert','waitFor'])
+// Every commit needs an assertion between itself and a neighbouring commit. Its
+// value is always a parameter, so the caller states the expected result.
+export function commitsGuarded(steps) {
+  let asserted=false,pending=false
+  for(const s of steps) {
+    if(s.op==='assert') { asserted=true; pending=false }
+    else if(s.op==='click' && [s.target??s.name].flat().some(isCommit)) {
+      if(pending) return false
+      pending=!asserted
+      asserted=false
+    }
+  }
+  return !pending
+}
+// Diagnostics for a warm replay: {hit,name,steps,tier}. The tier is memory or
+// disk. Not enumerable, so a tag never changes an entry, a step list or a store.
+const tag=(target,meta)=>Object.defineProperty(target,'jitMeta',{value:Object.freeze({hit:true,...meta})})
+export const jitHit=target=>target?.jitMeta
+const formats=new Set(['card16','expiry','phoneUS','dateDMY','dateMDY'])
+const ops=new Set(['click','fill','select','toggle','fillForm','assert','waitFor','navigate','type'])
+const slotFields={fill:'value',type:'text',select:'option',toggle:'desired',assert:'value',navigate:'url'}
+const checks=new Set(['titleIncludes','controlExists','controlAbsent','fieldEquals','anyTextIncludes','textNear'])
+const unsafe=c=>c.password || c.isPassword || c.sensitive || c.isSensitive || c.protected || c.hasPassword ||
+  c.disabled || c.enabled===false || c.truncated || c.stale || c.changed || c.coordinateOnly || /password/i.test(c.inputType)
+const rolePattern=/^(?:button|splitbutton|radiobutton|checkbox|edit|textbox|input|combobox|listitem|menuitem|tabitem|hyperlink|link|document|text)$/i
+const card=/\d(?:[\s-]?\d){12,18}/
+// Cards, phone and account numbers, and email addresses are never static labels.
+const personal=/\d(?:[\s().,_/·-]*\d){6,}|[^\s@]+@[^\s@]+\.[^\s@]+/
+// CVCs, one-time codes, expiries, API keys and labelled passwords. A match only
+// means that the workflow is not learned.
+const secretLike=/^\s*(?:\d{3,8}|\d{1,2}\s*[/-]\s*\d{2,4})\s*$|\b(?:[spr]k[-_]|gh[opsu]_|xox[a-z]-|AKIA|eyJ)[\w-]{8,}|(?=[\w+/=-]*\d)(?=[\w+/=-]*[a-z])[\w+/=-]{20,}|\b(?:password|passcode|pin|otp|token|secret|api[\s_-]?key|bearer)\s*[:=]\s*\S/i
+// A code inside a longer label, such as "Use code 482 913" or "Visa ending in 4242".
+const codeLike=/(?<!\d)(?:\d{5,8}|\d{3}[ -]\d{3})(?!\d)|\b(?:code|otp|pin|cvc|cvv|csc|passcode|password|token|key)\b\W{0,3}(?:is\W{1,3})?(?=[\w-]*\d)[\w-]{3,}|(?:\bend(?:s|ing)(?: in| with)?|[*x•●·]{2,})\s?\d{3,4}\b/i
+// Look through invisible characters, other digit scripts and typographic dashes.
+const visible=x=>x.normalize('NFKC').replace(/\p{Cf}/gu,'').replace(/\p{Nd}/gu,d=>d>='0' && d<='9'?d:'0').replace(/\p{Pd}/gu,'-')
+const confidential=x=>{ const t=visible(x); return personal.test(t) || secretLike.test(t) }
+const staticLabel=x=>typeof x==='string' && !!x.trim() && x.length<=320 && !/[\x00-\x1f]|\$\{/.test(x) && !confidential(x) && !codeLike.test(visible(x))
+// A name reaches the store only inside a hash, but a short hash is easy to reverse.
+export const safeJitName=x=>typeof x==='string' && /^[\w.-]{1,64}$/.test(x) && !confidential(x)
+const selectorFields=['name','automationId','landmark']
+const hashed=/^[0-9a-f]{40,64}$/
+const fingerprint=(hit,field)=>typeof hit[field]==='string' && hit[field] ? digest(hit[field]) : undefined
+const same=(hit,field,hash)=>!hash || fingerprint(hit,field)===hash
+
+// promoteAfter:1 promotes the first verified run. The default needs two identical runs.
+export function recordVerifiedMacro(meta,steps,bound=[],{promoteAfter=meta?.promoteAfter??2}={}) {
+  if(meta?.verified!==true || meta.ok===false || meta.unverified || !Array.isArray(steps) || !steps.length ||
+    steps.length>40 || !Array.isArray(bound) || !Number.isSafeInteger(promoteAfter) || promoteAfter<1) return null
+  // Only caller-supplied static labels may enter the template in clear text.
+  // Provider names, automation IDs and landmarks can echo form values.
+  const values=new Set(), entered=new Set()
+  for(const s of steps) {
+    if(!s || typeof s!=='object') return null
+    for(const v of [s.value,s.text,s.option,s.url,...Object.values(s.fields??{})]) {
+      const raw=v?.value??v
+      if(typeof raw!=='string' || !raw) continue
+      values.add(raw)
+      if(['fill','type','select','fillForm'].includes(s.op)) entered.add(raw.toLowerCase())
+    }
+  }
+  // Even a hash can reveal a short value, so an echo rejects the whole macro.
+  const contains=(text,v)=>v.length>=(/^\d+$/.test(v)?3:4) && text.includes(v)
+  const needles=[...values].map(v=>v.toLowerCase())
+  const echoes=x=>typeof x==='string' && needles.some(v=>v===x.toLowerCase() || contains(x.toLowerCase(),v))
+  const safeLabel=x=>staticLabel(x) && !echoes(x)
+  // An identity that carries an entered value could never match another run.
+  // The store key is its hash, so it must not hold anything confidential either.
+  const facts=Object.entries(meta).filter(([k])=>!volatile.has(k)), identity=JSON.stringify(facts)
+  if(card.test(visible(identity)) || facts.some(([,v])=>v!=null && !hashed.test(v) && confidential(typeof v==='string'?v:JSON.stringify(v)??'')) ||
+    [...entered].some(v=>contains(identity.toLowerCase(),JSON.stringify(v).slice(1,-1)))) return null
+  const template=[],keys=new Set(['controls'])
+  // A label reused by a later step needs its own value, never the first one.
+  const slot=(i,key,field,rest)=>{
+    const unique=keys.has(key) || /^step\d/.test(key)?'step'+i+(field===key?'.'+field:''):key
+    keys.add(unique)
+    return {field,...(unique!==field && {key:unique}),...rest}
+  }
+  for(const [i,s] of steps.entries()) {
+    if(!ops.has(s.op) ||
+      s.when || s.repeat || s.visual || s.control || s.optional || s.verify===false || s.replace===false || s.enter ||
+      s.button && s.button!=='left' || s.count>1 || s.double || s.hold || s.absent || s.title || s.frame || unsafe(s)) return null
+    const hits=bound.filter(b=>b?.step===i)
+    // A label that was only seen on screen has no control to bind to again.
+    if(hits.some(h=>unsafe(h) || h.source || h.type!=null && !(typeof h.type==='string' && rolePattern.test(h.type)) ||
+      [h.automationId,h.landmark,h.actual].some(x=>typeof x==='string' && personal.test(visible(x))) ||
+      echoes(h.automationId) || echoes(h.landmark))) return null
+    const hit=s.op==='fillForm'?{}:hits[0]??{}
+    const name=s.target??s.name
+    if(name!=null && !safeLabel(name)) return null
+    const locked=!reads.has(s.op) && (isCommit(name) || isCommit(hit.actual))
+    if(locked && (s.op!=='click' || s.visualFallback || !name || hit.actual!=null && hit.actual!==name)) return null
+    const role=s.role??(s.op==='assert'?undefined:s.type)
+    if(role!=null && (typeof role!=='string' || !rolePattern.test(role))) return null
+    const selector={type:hit.type??undefined,automationId:fingerprint(hit,'automationId'),landmark:fingerprint(hit,'landmark')}
+    const step={op:s.op}
+    if(role) step.role=role
+    if(s.format!=null) {
+      if(!formats.has(s.format)) return null
+      step.format=s.format
+    }
+    if(s.op==='assert') {
+      if(!checks.has(s.type)) return null
+      step.type=s.type
+      if(s.name) step.name=s.name
+    } else if(name) {
+      step.target=name
+      // waitFor accepts part of a label. Keep that, or a replay could never match.
+      if(s.op!=='waitFor' || s.exact===true) step.exact=true
+    }
+    else if(['click','fill','toggle','select','waitFor'].includes(s.op)) return null
+    if(s.ms!==undefined) {
+      if(!Number.isSafeInteger(s.ms) || s.ms<1 || s.ms>300000) return null
+      step.ms=s.ms
+    }
+    for(const flag of ['multiline','newTab','visualFallback']) if(typeof s[flag]==='boolean') step[flag]=s[flag]
+    const slots=[]
+    if(s.op==='fillForm') {
+      if(!s.fields || Array.isArray(s.fields) || !Object.keys(s.fields).length) return null
+      for(const [field,v] of Object.entries(s.fields)) {
+        if(!safeLabel(field) || isCommit(field) || v?.format!=null && !formats.has(v.format) ||
+          !['boolean','string'].includes(typeof (v?.value??v))) return null
+        const row=hits.find(h=>h.requested===field)
+        if(row && (isCommit(row.actual) || echoes(row.actual))) return null
+        const selector=row && Object.fromEntries([['type',row.type],['name',fingerprint(row,'actual')],
+          ['automationId',fingerprint(row,'automationId')],['landmark',fingerprint(row,'landmark')]].filter(([,v])=>v))
+        slots.push(slot(i,field,field,{format:v?.format,boolean:typeof v==='boolean',...(selector && {selector})}))
+      }
+    } else {
+      const field=slotFields[s.op]
+      if(field) slots.push(slot(i,s.op==='assert'?'step'+i:name??'step'+i,field,{boolean:s.op==='toggle'}))
+    }
+    template.push({step,selector,locked,slots})
+  }
+  const id=key(meta),prior=cache.get(id)
+  const repeated=!!prior && digest(prior.template)===digest(template), runs=repeated?prior.runs+1:1
+  const entry={template,runs,promoted:runs>=promoteAfter || repeated && prior.promoted}
+  cache.delete(id)
+  fromDisk.delete(id)
+  remember(id,entry)
+  return structuredClone(entry)
+}
+
+export function lookupCompiledMacro(meta) {
+  const id=key(meta),entry=cache.get(id)
+  if(!entry?.promoted) return null
+  const name=meta.id??meta.name
+  return tag(structuredClone(entry),{name:safeJitName(name)?name:'unnamed',
+    steps:entry.template.length,tier:fromDisk.has(id)?'disk':'memory'})
+}
+
+function resolve(step,selector,locked,controls) {
+  const pool=controls.filter(c=>c && !unsafe(c) && typeof c.name==='string' && c.name.trim() &&
+    (!selector.type || selector.type===c.type) && same(c,'landmark',selector.landmark))
+  const exact=pool.filter(c=>selector.name?same(c,'name',selector.name):c.name===step.target)
+  const matches=exact.filter(c=>same(c,'automationId',selector.automationId))
+  // A conflicting exact name vetoes recovery by ID. Only a unique, scoped
+  // automation ID can recover a renamed non-commit control.
+  const hits=!locked && !exact.length && selector.automationId ?
+    pool.filter(c=>same(c,'automationId',selector.automationId)) : matches
+  if(hits.length!==1 || locked && exact.length!==1 || !locked && isCommit(hits[0].name))
+    throw Error('Unsafe workflow binding')
+  return hits[0]
+}
+
+export function instantiateCompiledMacro(entry,params={}) {
+  if(!entry?.promoted) throw Error('Workflow not promoted')
+  if(params.controls!==undefined && !Array.isArray(params.controls)) throw Error('Invalid workflow controls')
+  const steps=entry.template.map(({step,selector,locked,slots},i)=>{
+    const result={...step}
+    if(step.op==='fillForm') result.fields=Object.create(null)
+    for(const {field,key=field,format,boolean,selector} of slots) {
+      const override='step'+i+(result.fields?'.'+field:'')
+      const source=Object.hasOwn(params,override)?override:key
+      if(!Object.hasOwn(params,source)) throw Error('Missing parameter '+key)
+      const value=params[source]
+      if(typeof value!==(boolean?'boolean':'string')) throw Error('Invalid parameter '+key)
+      if(result.fields) {
+        // A recorded control must still be the same one. Bind to its exact label.
+        const label=selector && params.controls!==undefined?resolve({target:field},selector,false,params.controls).name:field
+        if(Object.hasOwn(result.fields,label)) throw Error('Unsafe workflow binding')
+        result.fields[label]=format?{value,format}:value
+      } else result[field]=value
+    }
+    // The control that waitFor expects need not exist yet.
+    if(step.target && step.op!=='waitFor' && params.controls!==undefined) {
+      const hit=resolve(step,selector,locked || isCommit(step.target),params.controls)
+      result.target=hit.name
+      if(hit.control) result.control=hit.control
+    }
+    return result
+  })
+  const {name='unnamed',tier='memory'}=jitHit(entry)??{}
+  return tag(steps,{name,steps:steps.length,tier})
+}
+
+// Optional disk store. It holds labels, parameter names and SHA-256 selector
+// fingerprints, never a value. Files are untrusted: accept only a shape that
+// recordVerifiedMacro can produce, recompute every commit lock, and require an
+// assertion for each commit.
+const only=(o,...allowed)=>!!o && typeof o==='object' && !Array.isArray(o) && Object.keys(o).every(k=>allowed.includes(k))
+const optional=(x,test)=>x===undefined || test(x)
+const isRole=x=>typeof x==='string' && rolePattern.test(x)
+const isHash=x=>typeof x==='string' && /^[0-9a-f]{64}$/.test(x)
+const isBoolean=x=>typeof x==='boolean'
+const validSelector=s=>only(s,'type',...selectorFields) && optional(s.type,isRole) && selectorFields.every(k=>optional(s[k],isHash))
+function validStep(row) {
+  if(!only(row,'step','selector','locked','slots') || !Array.isArray(row.slots) || !validSelector(row.selector)) return false
+  const {step:s,slots}=row
+  if(!only(s,'op','role','format','type','name','target','exact','ms','multiline','newTab','visualFallback') || !ops.has(s.op)) return false
+  const name=s.target??s.name, form=s.op==='fillForm', field=slotFields[s.op]
+  if(!optional(s.role,isRole) || !optional(s.format,x=>formats.has(x)) || !optional(s.multiline,isBoolean) || !optional(s.newTab,isBoolean) ||
+    !optional(s.visualFallback,isBoolean) || s.visualFallback!==undefined && s.op!=='click' ||
+    !optional(s.ms,x=>Number.isSafeInteger(x) && x>0 && x<=300000) || (s.op==='assert'?!checks.has(s.type) || s.target!==undefined:s.type!==undefined || s.name!==undefined) ||
+    !optional(name,staticLabel) || (s.op==='waitFor'?!optional(s.exact,x=>x===true):(s.target!==undefined) !== (s.exact===true)) ||
+    ['click','fill','toggle','select','waitFor'].includes(s.op) && !s.target) return false
+  if(row.locked!==(!reads.has(s.op) && isCommit(name)) || row.locked && (s.op!=='click' || s.visualFallback)) return false
+  return (form?slots.length>0 && slots.length<=40:slots.length===Number(!!field)) && slots.every(x=>
+    only(x,'field','key','format','boolean','selector') && isBoolean(x.boolean) && optional(x.key,staticLabel) && optional(x.format,f=>formats.has(f)) &&
+    optional(x.selector,validSelector) && (form?staticLabel(x.field) && !isCommit(x.field):x.field===field && x.boolean===(s.op==='toggle')))
+}
+const validEntry=e=>only(e,'template','runs','promoted') && isBoolean(e.promoted) && Number.isSafeInteger(e.runs) && e.runs>0 &&
+  Array.isArray(e.template) && e.template.length>0 && e.template.length<=40 && e.template.every(validStep) && commitsGuarded(e.template.map(row=>row.step))
+const storeFile=path=>{
+  const info=lstatSync(path,{throwIfNoEntry:false})
+  if(info && (!info.isFile() || info.nlink!==1)) throw Error('Invalid workflow store')
+  return info
+}
+
+// Return the number of entries loaded. Entries learned in this process win, unless
+// another process has since verified the same workflow more often.
+// A missing, oversized or corrupt store is a cold start.
+export function loadJitStore(path) {
+  if(!path) return 0
+  try {
+    const info=storeFile(path)
+    if(!info || info.size>maxStoreBytes) return 0
+    const data=JSON.parse(readFileSync(path,'utf8'))
+    if(data?.version!==1 || !Array.isArray(data.entries)) return 0
+    const newer=([id,entry])=>{
+      const known=cache.get(id)
+      return !known || entry.runs>known.runs && digest(entry.template)===digest(known.template)
+    }
+    const rows=data.entries.slice(-capacity).filter(row=>Array.isArray(row) && isHash(row[0]) && validEntry(row[1]) && newer(row))
+    const loaded=new Set(rows.map(([id])=>id)), learned=[...cache].filter(([id])=>!loaded.has(id))
+    cache.clear()
+    for(const [id] of rows) fromDisk.add(id)
+    for(const [id,entry] of [...rows,...learned]) remember(id,entry)
+    return rows.filter(([id])=>cache.has(id)).length
+  } catch { return 0 }
+}
+
+// Replace the store atomically. A failed write leaves the old file intact and
+// returns false, because losing a cache must not fail a finished workflow. With
+// meta, true also means that this one workflow is in the file, not only in memory.
+export function saveJitStore(path,meta) {
+  if(!path) return false
+  const rows=[], kept=new Set()
+  let bytes=64, temp
+  for(const [id,entry] of [...cache].reverse()) {
+    const row=JSON.stringify([id,entry])
+    const size=Buffer.byteLength(row)+1
+    // One oversized entry must not push out the others.
+    if(bytes+size>maxStoreBytes || !validEntry(JSON.parse(row)[1])) continue
+    bytes+=size
+    rows.unshift(row)
+    kept.add(id)
+  }
+  try {
+    storeFile(path)
+    mkdirSync(dirname(path),{recursive:true,mode:0o700})
+    temp=path+'.'+randomUUID()+'.tmp'
+    writeFileSync(temp,'{"version":1,"entries":['+rows.join(',')+']}',{flag:'wx',mode:0o600})
+    renameSync(temp,path)
+    return !meta || kept.has(key(meta))
+  } catch {
+    if(temp) try { unlinkSync(temp) } catch {}
+    return false
+  }
+}

@@ -1,0 +1,422 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Map = System.Collections.Generic.Dictionary<string,object>;
+
+namespace Nassimdive
+{
+    internal static partial class Capture
+    {
+        sealed class ScreenDib : IDisposable
+        {
+            [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
+            [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd,IntPtr dc);
+            [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+            [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc,int[] header,uint usage,out IntPtr bits,IntPtr section,uint offset);
+            [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc,IntPtr bitmap);
+            [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dst,int x,int y,int w,int h,IntPtr src,int sx,int sy,int op);
+            [DllImport("gdi32.dll")] static extern bool GdiFlush();
+            [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+            [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+            IntPtr screen,dc,dib,bits,old;
+            readonly Rectangle rect;
+            internal readonly int[] data;
+
+            internal ScreenDib(Rectangle r)
+            {
+                rect=r;
+                data=new int[checked(r.Width*r.Height)];
+                try
+                {
+                    screen=GetDC(IntPtr.Zero);
+                    dc=CreateCompatibleDC(screen);
+                    int[] header={40,r.Width,-r.Height,1|(32<<16),0,0,0,0,0,0};
+                    dib=CreateDIBSection(screen,header,0,out bits,IntPtr.Zero,0);
+                    if(screen==IntPtr.Zero || dc==IntPtr.Zero || dib==IntPtr.Zero || bits==IntPtr.Zero ||
+                        (old=SelectObject(dc,dib))==IntPtr.Zero || old==(IntPtr)(-1))
+                        throw new Exception("Cannot initialize screen capture.");
+                }
+                catch { Dispose(); throw; }
+            }
+            void Blit(int x,int y,int width,int height)
+            {
+                if(!BitBlt(dc,0,0,width,height,screen,x,y,0xcc0020) || !GdiFlush())
+                    throw new Exception("Screen capture failed.");
+            }
+            internal void Grab()
+            {
+                Blit(rect.X,rect.Y,rect.Width,rect.Height);
+                Marshal.Copy(bits,data,0,data.Length);
+            }
+            internal int Pixel(int x,int y)
+            {
+                if(!rect.Contains(x,y)) throw new Exception("Target outside search region.");
+                Blit(x,y,1,1);
+                return Marshal.ReadInt32(bits);
+            }
+            // The finder modifies only data. This view borrows the unmodified
+            // top-down DIB until the next blit and must be disposed before it.
+            internal Bitmap View()
+            {
+                return new Bitmap(rect.Width,rect.Height,rect.Width*4,PixelFormat.Format32bppRgb,bits);
+            }
+            public void Dispose()
+            {
+                if(old!=IntPtr.Zero && old!=(IntPtr)(-1)) SelectObject(dc,old);
+                // Even a failed restore must deselect the bitmap before deletion.
+                if(dc!=IntPtr.Zero) DeleteDC(dc);
+                if(dib!=IntPtr.Zero) DeleteObject(dib);
+                if(screen!=IntPtr.Zero) ReleaseDC(IntPtr.Zero,screen);
+                old=bits=dib=dc=screen=IntPtr.Zero;
+            }
+        }
+
+        struct Blob
+        {
+            internal int X,Y,Count;
+            internal Rectangle Box;
+            internal bool Near(Blob b)
+            {
+                return Math.Abs(X-b.X)<=4 && Math.Abs(Y-b.Y)<=4;
+            }
+        }
+
+        // Copy any bitmap to packed 32-bit pixels that the finder may overwrite.
+        static int[] Raw(Bitmap image)
+        {
+            int w=image.Width,h=image.Height;
+            var raw=new int[checked(w*h)];
+            var bits=image.LockBits(new Rectangle(0,0,w,h),ImageLockMode.ReadOnly,PixelFormat.Format32bppRgb);
+            try
+            {
+                if(bits.Stride==w*4) Marshal.Copy(bits.Scan0,raw,0,raw.Length);
+                else for(int row=0;row<h;row++)
+                    Marshal.Copy(IntPtr.Add(bits.Scan0,row*bits.Stride),raw,row*w,w);
+            }
+            finally { image.UnlockBits(bits); }
+            return raw;
+        }
+
+        sealed class ColorRule
+        {
+            internal int rgb,tol,min;
+            int[] queue;
+            int[] data;
+            int tail,visited;
+            Blob best,rival;
+            // Another component is at least half as large. Reliable only
+            // after a unique search, which samples finely enough to see it.
+            internal bool Ambiguous { get { return best.Count>0 && rival.Count*2>=best.Count; } }
+            internal Blob Rival { get { return rival; } }
+            internal bool Matches(int c)
+            {
+                // One unsigned comparison per channel covers both ends of the range.
+                uint span=(uint)(2*tol);
+                return (uint)((c&255)-(rgb&255)+tol)<=span && (uint)(((c>>8)&255)-((rgb>>8)&255)+tol)<=span &&
+                    (uint)(((c>>16)&255)-(rgb>>16)+tol)<=span;
+            }
+
+            void Visit(int i)
+            {
+                if(!Matches(data[i])) return;
+                data[i]=visited;
+                // Each pixel enters once, so a full-size queue never grows again.
+                if(tail==queue.Length) Array.Resize(ref queue,Math.Min(data.Length,tail*2));
+                queue[tail++]=i;
+            }
+
+            // Flood only matching components, at full resolution. A seed can
+            // be anywhere in the shape, including a thin arm of a larger blob.
+            void Refine(int start,Rectangle r,ref int first)
+            {
+                int w=r.Width,left=w,right=0,top=r.Height,bottom=0,earliest=start;
+                long sx=0,sy=0;
+                tail=1;
+                queue[0]=start;
+                data[start]=visited;
+                for(int j=0;j<tail;j++)
+                {
+                    if((j&65535)==65535) Session.Check();
+                    int k=queue[j],y=k/w,x=k-y*w;
+                    earliest=Math.Min(earliest,k);
+                    left=Math.Min(left,x); right=Math.Max(right,x);
+                    top=Math.Min(top,y); bottom=Math.Max(bottom,y);
+                    sx+=x; sy+=y;
+                    if(x>0) Visit(k-1);
+                    if(x<w-1) Visit(k+1);
+                    if(k>=w) Visit(k-w);
+                    if(k<data.Length-w) Visit(k+w);
+                }
+                if(tail<min) return;
+                // Preserve raster-order ties regardless of which seed was found first.
+                bool smaller=tail<best.Count || (tail==best.Count && earliest>=first);
+                if(smaller && tail<=rival.Count) return;
+                var blob=Shape(r,left,top,right,bottom,(int)(sx/tail),(int)(sy/tail));
+                if(smaller) { rival=blob; return; }
+                rival=best;
+                first=earliest;
+                best=blob;
+            }
+
+            Blob Shape(Rectangle r,int left,int top,int right,int bottom,int cx,int cy)
+            {
+                int w=r.Width;
+                var blob=new Blob {Count=tail,X=r.X+cx,Y=r.Y+cy,
+                    Box=new Rectangle(r.X+left,r.Y+top,right-left+1,bottom-top+1)};
+                if(tail==blob.Box.Width*blob.Box.Height) return blob;
+                // A concave or hollow component needs a real pixel nearest the centroid.
+                int distance=int.MaxValue,nearest=int.MaxValue;
+                for(int j=0;j<tail;j++)
+                {
+                    if((j&65535)==65535) Session.Check();
+                    int k=queue[j],y=k/w,x=k-y*w,d=Math.Abs(x-cx)+Math.Abs(y-cy);
+                    if(d>distance || (d==distance && k>=nearest)) continue;
+                    distance=d; nearest=k; blob.X=r.X+x; blob.Y=r.Y+y;
+                    if(d==0) break;
+                }
+                return blob;
+            }
+
+            internal Blob? Find(int[] buffer,Rectangle r,int seed,bool unique)
+            {
+                data=buffer;
+                // Targets are small. Do not reserve a queue as large as the client.
+                if(queue==null) queue=new int[Math.Min(65536,data.Length)];
+                // Flipping each channel's high bit puts it 128 away (tol <= 80),
+                // even for black targets and DIBs with arbitrary alpha bytes.
+                visited=rgb^0x808080;
+                int w=r.Width;
+                Session.Check();
+                var halo=Session.HaloBounds;
+                if(halo!=null) foreach(var edge in halo)
+                {
+                    var overlap=Rectangle.Intersect(r,edge);
+                    if(overlap.Width<=0) continue;
+                    for(int y=overlap.Top;y<overlap.Bottom;y++)
+                    {
+                        int start=(y-r.Top)*w+overlap.Left-r.Left;
+                        for(int i=start;i<start+overlap.Width;i++) data[i]=visited;
+                    }
+                }
+                best=rival=new Blob();
+                int first=int.MaxValue;
+                if(seed>=0)
+                {
+                    if(!Matches(data[seed])) throw new Exception("Seed intersects a display indicator.");
+                    Refine(seed,r,ref first);
+                    return new Blob {Count=tail};
+                }
+                // First sample one pixel per 4x4 block. A thin component could
+                // miss every sample. Check sparse horizontal and vertical lines
+                // too: each unsampled interior has (gap-1)^2 < threshold pixels.
+                // No 4-connected rival large enough to matter can hide in one.
+                const int stride=4;
+                int gap=0,blue=(rgb&255)-tol;
+                uint range=(uint)(2*tol);
+                for(int pass=0;pass<2;pass++)
+                {
+                    for(int y=0;y<r.Height;y+=pass==0 ? stride : 1)
+                    {
+                        if((y&63)==0) Session.Check();
+                        int step=pass==0 ? stride : (y%gap==0 ? 1 : gap);
+                        int end=(y+1)*w;
+                        for(int i=y*w;i<end;i+=step)
+                        {
+                            // Reject most background on one channel, held in registers.
+                            int c=buffer[i];
+                            if((uint)((c&255)-blue)<=range && Matches(c)) Refine(i,r,ref first);
+                        }
+                    }
+                    int threshold=Math.Max(min,unique ? (best.Count+1)/2 : best.Count);
+                    gap=(int)Math.Ceiling(Math.Sqrt(threshold));
+                }
+                return best.Count==0 ? (Blob?)null : best;
+            }
+
+            internal void Seed(Map a,Region area,Rectangle scan)
+            {
+                bool explicitColor=a.ContainsKey("color");
+                tol=Opt.Num(a,"tol",4,80,explicitColor?32:28);
+                int minimum=400;
+                if(explicitColor)
+                {
+                    if(a.ContainsKey("x") || a.ContainsKey("y")) throw new Exception("Choose color or a frame seed.");
+                    string name=Opt.Str(a,"color").ToLowerInvariant();
+                    switch(name)
+                    {
+                        case "blue": case "red": case "green": case "yellow": case "cyan":
+                        case "orange": case "purple": case "white":
+                            rgb=Color.FromName(name).ToArgb()&0xffffff;
+                            break;
+                        default:
+                            if(name.Length!=7 || name[0]!='#' || !int.TryParse(name.Substring(1),
+                                System.Globalization.NumberStyles.AllowHexSpecifier,System.Globalization.CultureInfo.InvariantCulture,out rgb))
+                                throw new Exception("Expected a named color or #RRGGBB.");
+                            break;
+                    }
+                }
+                else
+                {
+                    var point=new Map(a);
+                    TranslateFocus(point,area.Target);
+                    Rectangle crop=Rectangle.Intersect(scan,source);
+                    int x=(int)point["x"],y=(int)point["y"];
+                    if(!crop.Contains(x,y) || Session.IsStopPoint(x,y)) throw new Exception("Seed outside usable search region.");
+                    using(var image=Desktop.CopyFrame(frame,area.Target,crop))
+                    {
+                        var raw=Raw(image);
+                        int seed=(y-crop.Y)*crop.Width+x-crop.X;
+                        rgb=raw[seed]&0xffffff;
+                        minimum=Math.Max(16,Math.Min(1000000,Find(raw,crop,seed,false).Value.Count/2));
+                    }
+                }
+                min=Opt.Num(a,"minArea",16,1000000,minimum);
+            }
+        }
+
+        static Map RegionBox(Map a)
+        {
+            var v=a["region"] as IList;
+            if(v==null || v.Count!=4) throw new Exception("Expected region [x,y,w,h].");
+            return new Map{{"x",v[0]},{"y",v[1]},{"w",v[2]},{"h",v[3]}};
+        }
+
+        internal static void Reflex(Map a,Map response,Func<int,int,bool> stop,Action onDispatch)
+        {
+            var hits=new List<object>();
+            var report=new Map{{"hits",hits},{"count",0},{"reason","aborted"},{"elapsedMs",0}};
+            response["reflex"]=report;
+            var clock=Stopwatch.StartNew();
+            try
+            {
+                bool framed=a.ContainsKey("frame");
+                bool guarded=framed || a.ContainsKey("sourceFrame");
+                if(guarded) RequireFrame(a);
+                if(!framed && !a.ContainsKey("color")) throw new Exception("Provide color or a frame seed.");
+                if(!a.ContainsKey("window") && (!framed || owner==IntPtr.Zero))
+                    throw new Exception("Reflex needs a window or foreground window frame.");
+                var area=ClientRegion(a.ContainsKey("window") ? Desktop.Window(a) : owner);
+                if(framed && area.Target!=owner) throw new Exception("Frame belongs to another window.");
+                VerifyLive(area);
+                Rectangle scan=framed ? Rectangle.Intersect(area.Box,source) : area.Box;
+                if(a.ContainsKey("region"))
+                {
+                    var box=RegionBox(a);
+                    if(framed)
+                    {
+                        box["frame"]=frame;
+                        scan.Intersect(Area(box,area));
+                    }
+                    else
+                    {
+                        int x=Opt.Num(box,"x",0,area.Box.Width-1),y=Opt.Num(box,"y",0,area.Box.Height-1);
+                        scan.Intersect(new Rectangle(area.Box.X+x,area.Box.Y+y,
+                            Opt.Num(box,"w",1,area.Box.Width-x),Opt.Num(box,"h",1,area.Box.Height-y)));
+                    }
+                }
+                if(scan.Width<=0 || scan.Height<=0) throw new Exception("Empty search region.");
+                var rule=new ColorRule();
+                rule.Seed(a,area,scan);
+                int want=Opt.Num(a,"times",1,50,1),ms=Opt.Num(a,"ms",100,20000,8000);
+                int stableFrames=Opt.Num(a,"stableFrames",1,5,2),stable=0;
+                bool unique=a.ContainsKey("unique") && (bool)a["unique"];
+                string until=Opt.Str(a,"untilText","");
+                var query=new Map{{"title",until},{"limit",1}};
+                long lastHit=0,nextRead=0,gone=-1,deadline=Session.UiTime+ms-clock.ElapsedMilliseconds;
+                Blob? clicked=null;
+                Blob candidate=new Blob();
+                using(var dib=new ScreenDib(scan))
+                while(clock.ElapsedMilliseconds<ms)
+                {
+                    try { if(DwmFlush()!=0) Thread.Sleep(8); }
+                    catch(DllNotFoundException) { Thread.Sleep(8); }
+                    catch(EntryPointNotFoundException) { Thread.Sleep(8); }
+                    Session.CheckDisplay();
+                    VerifyLive(area);
+                    if(guarded) RequireFrame(a);
+                    dib.Grab();
+                    var b=rule.Find(dib.data,scan,-1,unique);
+                    if(unique && rule.Ambiguous) throw new Exception("Multiple comparable targets. Narrow the region.");
+                    long now=clock.ElapsedMilliseconds;
+                    if(now>=ms) break;
+                    // The next target can appear where the last one was. Skip that
+                    // place until it stays empty for longer than a repaint or flash.
+                    if(b.HasValue) gone=-1;
+                    else if(gone<0) gone=now;
+                    else if(now-gone>=250) clicked=null;
+                    // On slow displays a confirmation can span the OCR interval.
+                    // Don't repeatedly discard a run of agreeing samples.
+                    bool confirming=stable>0 && b.HasValue && candidate.Near(b.Value);
+                    if(until.Length>0 && now>=nextRead && (b==null || (!confirming && now-lastHit>=500)))
+                    {
+                        // Completion text can be anywhere in the client. Reuse the
+                        // same capture when it covers the entire client.
+                        bool full=scan==area.Box;
+                        VerifyLive(area);
+                        using(var image=full ? dib.View() : area.Buffer())
+                        {
+                            if(!full) area.Copy(image);
+                            try
+                            {
+                                if(ReadText.Read(image,area.Box,query,deadline:deadline).lines.Count>0)
+                                { report["reason"]="untilText"; return; }
+                            }
+                            catch(TimeoutException) { report["reason"]="deadline"; return; }
+                        }
+                        nextRead=clock.ElapsedMilliseconds+300;
+                        VerifyLive(area);
+                        // OCR can outlive the candidate. Require fresh samples.
+                        stable=0;
+                        continue;
+                    }
+                    if(b==null || (clicked.HasValue && clicked.Value.Near(b.Value)))
+                    { stable=0; continue; }
+                    // Count the first frame at a different location immediately.
+                    // Anchor agreement to that frame so slowly drifting blobs reset.
+                    if(!confirming) { candidate=b.Value; stable=0; }
+                    if(++stable<stableFrames) continue;
+                    Press(a,area,guarded,b.Value,rule,dib,clock,ms,report,stop,onDispatch);
+                    lastHit=clock.ElapsedMilliseconds;
+                    hits.Add(new {x=b.Value.X,y=b.Value.Y,ms=lastHit});
+                    report["count"]=hits.Count;
+                    report["elapsedMs"]=lastHit;
+                    clicked=b; stable=0;
+                    // Allow a brief blank repaint between consecutive targets.
+                    nextRead=Math.Max(nextRead,lastHit+100);
+                    if(hits.Count==want) { report["reason"]="times"; return; }
+                }
+                report["reason"]="deadline";
+            }
+            finally { report["elapsedMs"]=clock.ElapsedMilliseconds; }
+        }
+
+        // Allocate the input callbacks only for a confirmed target. Exceptions
+        // propagate out of Reflex, including partial or uncertain dispatch.
+        static void Press(Map a,Region area,bool guarded,Blob b,ColorRule rule,ScreenDib dib,
+                          Stopwatch clock,int ms,Map report,Func<int,int,bool> stop,Action onDispatch)
+        {
+            var click=new Map{{"op","click"},{"x",b.X},{"y",b.Y}};
+            Input.Run(click,delegate {
+                Session.CheckDisplay();
+                VerifyLive(area);
+                if(guarded) RequireFrame(a);
+                Desktop.CheckPoint(click,area.Target);
+                if(stop(b.X,b.Y)) throw new Exception("Target intersects a Stop button.");
+                if(clock.ElapsedMilliseconds>=ms)
+                {
+                    report["reason"]="deadline";
+                    throw new TimeoutException("Reflex deadline reached before press.");
+                }
+            },stop,delegate {
+                // Hover can remove the candidate. Only this pixel was consumed.
+                if(!rule.Matches(dib.Pixel(b.X,b.Y)))
+                    throw new Exception("Reflex target changed before press.");
+            },onDispatch);
+        }
+    }
+}

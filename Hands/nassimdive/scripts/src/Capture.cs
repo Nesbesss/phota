@@ -1,0 +1,929 @@
+using System;
+using System.Drawing;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Windows.Forms;
+using Map = System.Collections.Generic.Dictionary<string,object>;
+
+namespace Nassimdive
+{
+    // The STA owns the payload once started. Timeout closes the write gate
+    // even if a guard, WinForms or the clipboard owner has blocked the STA.
+    internal static class ClipboardWriter
+    {
+        internal static void Write(Func<object> prepare, Action guard, Action verify, Action onDispatch,
+                                   IDisposable owned = null)
+        {
+            const int idle=0, writing=1, closed=2;
+            int state=idle, attempted=0;
+            long deadline=Session.UiTime+Math.Min(1500L,Session.BatchRemaining());
+            Exception failure=null;
+            Thread worker;
+            try
+            {
+                worker=new Thread(delegate()
+                {
+                    try
+                    {
+                        using(owned)
+                        {
+                            object data=prepare();
+                            for(int retry=0;;retry++)
+                            {
+                                if(Volatile.Read(ref state)==closed) return;
+                                if(guard!=null) guard();
+                                Session.CheckDesktop();
+                                if(Interlocked.CompareExchange(ref state,writing,idle)!=idle) return;
+                                try
+                                {
+                                    if(Volatile.Read(ref state)==closed) return;
+                                    Session.Check();
+                                    Session.CheckDisplay();
+                                    if(Session.UiTime>=deadline) throw new TimeoutException("Clipboard copy timed out.");
+                                    Volatile.Write(ref attempted,1);
+                                    Clipboard.SetDataObject(data,true,0,0);
+                                    break;
+                                }
+                                catch(ExternalException)
+                                {
+                                    if(retry>=3) throw;
+                                }
+                                finally { Interlocked.CompareExchange(ref state,idle,writing); }
+                                if(Volatile.Read(ref state)==closed) return;
+                                Session.Pause(25);
+                            }
+                            if(verify!=null) verify();
+                        }
+                    }
+                    catch(Exception ex) { failure=ex; }
+                }) { IsBackground=true, Name="Nassimdive clipboard" };
+                worker.SetApartmentState(ApartmentState.STA);
+                worker.Start();
+            }
+            catch { if(owned!=null) owned.Dispose(); throw; }
+            try
+            {
+                while(true)
+                {
+                    long remaining=deadline-Session.UiTime;
+                    if(remaining<=0) throw new TimeoutException("Clipboard copy timed out. Inspect before retrying.");
+                    if(worker.Join((int)Math.Min(25L,remaining))) break;
+                    Session.Check();
+                }
+                if(failure!=null) throw failure;
+            }
+            finally
+            {
+                bool inFlight=Interlocked.Exchange(ref state,closed)==writing;
+                if(inFlight) Session.Stop("clipboard_write_uncertain");
+                if((inFlight || Volatile.Read(ref attempted)!=0) && onDispatch!=null) onDispatch();
+            }
+        }
+    }
+
+    internal static partial class Capture
+    {
+        [DllImport("dwmapi.dll")] static extern int DwmFlush();
+        static int frame;
+        static Rectangle source;
+        static Size pixels;
+        static IntPtr owner;
+        static Rectangle ownerBounds;
+        static int ownerPid;
+        static byte[] lastDigest;
+        static readonly ImageCodecInfo Jpeg = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+
+        internal static Region GuardedLook
+        {
+            get {return snapshot!=null && snapshot.Area.LookTitle!=null ? snapshot.Area : null;}
+        }
+        static void ClearSnapshot()
+        {
+            snapshot=null;
+            lastDigest=null;
+            owner=IntPtr.Zero;
+            ownerPid=0;
+            ownerBounds=source=Rectangle.Empty;
+            pixels=Size.Empty;
+        }
+        internal static void ClearForDisplayReset()
+        {
+            mark=null;
+            ClearSnapshot();
+        }
+        internal static void RetireWindow(IntPtr window)
+        {
+            if(mark!=null && mark.Area.Target==window) mark=null;
+            if(owner==window) ClearSnapshot();
+        }
+        internal static void RequireFrame(Map a)
+        {
+            if (snapshot == null || frame == 0 || Opt.Num(a,a.ContainsKey("sourceFrame")?"sourceFrame":"frame",1,int.MaxValue) != frame ||
+                (a.ContainsKey("frame") && Opt.Num(a,"frame",1,int.MaxValue)!=frame))
+                throw new Exception("Stale screenshot. Use the latest frame or absolute coordinates.");
+            if (owner != IntPtr.Zero && (Desktop.ProcessOf(owner) != ownerPid || Desktop.Bounds(owner) != ownerBounds))
+                throw new Exception("The captured window moved or changed. Take a new shot.");
+            if(owner!=IntPtr.Zero && a.ContainsKey("window") && Desktop.Window(a)!=owner)
+                throw new Exception("The frame belongs to another window. Inspect the intended window.");
+            snapshot.Area.CheckClient();
+            snapshot.Area.CheckTitle();
+        }
+        public static void Translate(Map a)
+        {
+            if (!a.ContainsKey("frame")) return;
+            RequireFrame(a);
+            if(owner!=IntPtr.Zero) a["window"]=owner.ToInt32();
+            Pair(a,"x","y");
+            if (a.ContainsKey("toX") || a.ContainsKey("toY")) Pair(a,"toX","toY");
+        }
+        internal static void TranslateFocus(Map a,IntPtr host)
+        {
+            RequireFrame(a);
+            if(owner!=host || owner==IntPtr.Zero)
+                throw new Exception("Use a screenshot of the same window for point focus.");
+            Pair(a,"x","y");
+        }
+        static void Pair(Map a,string x,string y)
+        {
+            int px = Opt.Num(a,x,0,pixels.Width-1), py = Opt.Num(a,y,0,pixels.Height-1);
+            a[x] = source.X + (int)((px + 0.5) * source.Width / pixels.Width);
+            a[y] = source.Y + (int)((py + 0.5) * source.Height / pixels.Height);
+        }
+
+        static Rectangle Area(Map a,Region region)
+        {
+            if (a.ContainsKey("frame"))
+            {
+                if (!a.ContainsKey("x")) return source;
+                int x = Opt.Num(a,"x",0,pixels.Width-1), y = Opt.Num(a,"y",0,pixels.Height-1);
+                int w = Opt.Num(a,"w",1,pixels.Width-x), h = Opt.Num(a,"h",1,pixels.Height-y);
+                // Round outwards so a boundary pixel never gets lost on a scaled monitor.
+                return Rectangle.FromLTRB(source.X + x * source.Width / pixels.Width,
+                    source.Y + y * source.Height / pixels.Height,
+                    source.X + (int)Math.Ceiling((x+w) * (double)source.Width / pixels.Width),
+                    source.Y + (int)Math.Ceiling((y+h) * (double)source.Height / pixels.Height));
+            }
+            bool crop = a.ContainsKey("w") || a.ContainsKey("h") || a.ContainsKey("x") || a.ContainsKey("y");
+            if ((crop ? 1 : 0) + (a.ContainsKey("window") ? 1 : 0) + (a.ContainsKey("display") ? 1 : 0) > 1)
+                throw new Exception("Choose one screenshot target: display, window or x/y/w/h.");
+            Rectangle r;
+            if (crop)
+                r = new Rectangle(Opt.Num(a,"x"),Opt.Num(a,"y"),Opt.Num(a,"w",1,16384),Opt.Num(a,"h",1,16384));
+            else if (a.ContainsKey("window"))
+            {
+                var window = region.Target;
+                r = a.ContainsKey("control") ? Desktop.ControlBounds(window,a)
+                    : region.ClientBounds ?? region.Bounds;
+            }
+            else
+            {
+                Screen[] screens = Screen.AllScreens;
+                int d = Opt.Num(a,"display",0,screens.Length,Array.FindIndex(screens,s => s.Primary) + 1);
+                r = d == 0 ? SystemInformation.VirtualScreen : screens[d-1].Bounds;
+            }
+            r.Intersect(SystemInformation.VirtualScreen);
+            if (r.Width <= 0 || r.Height <= 0 || (long)r.Width * r.Height > 64000000 ||
+                !Screen.AllScreens.Any(s => s.Bounds.IntersectsWith(r)))
+                throw new Exception("No visible pixels or capture too large. Use a smaller region.");
+            return r;
+        }
+
+
+        internal sealed class Region
+        {
+            public readonly IntPtr Target;
+            public readonly Rectangle Bounds, Box;
+            internal readonly Rectangle? ClientBounds;
+            public readonly int Pid;
+            internal readonly string LookTitle;
+            bool expired, clientExpired;
+            public Region(Map a, bool changed,Desktop.WindowIdentity? verified=null)
+            {
+                if (changed) DwmFlush();
+                if(a.ContainsKey("frame"))
+                {
+                    RequireFrame(a);
+                    Target=owner;
+                    ClientBounds=snapshot.Area.ClientBounds;
+                    if(Target!=IntPtr.Zero) Pid=Desktop.ProcessOf(Target);
+                }
+                else if(a.ContainsKey("window"))
+                {
+                    var target=verified ?? new Desktop.WindowIdentity(a);
+                    Target=target.Handle;
+                    Pid=target.Pid;
+                    // Preserve the original client even when Area clips it
+                    // to the virtual screen or a later frame crops it again.
+                    if(!a.ContainsKey("control") && Opt.Str(a,"crop","full")=="client")
+                        ClientBounds=Desktop.Client(Target);
+                }
+                if (Target!=IntPtr.Zero)
+                {
+                    Bounds=Desktop.Bounds(Target);
+                    if(a.ContainsKey("lookPid") && Pid!=Opt.Num(a,"lookPid",1,int.MaxValue))
+                        throw new Exception("The look window changed before capture.");
+                    if(a.ContainsKey("lookTitle")) LookTitle=Opt.Str(a,"lookTitle");
+                    else if(a.ContainsKey("frame") && snapshot!=null) LookTitle=snapshot.Area.LookTitle;
+                }
+                Box=Area(a,this);
+            }
+            public Region(Region original,Rectangle cropped)
+            {
+                Target=original.Target; Bounds=original.Bounds; Pid=original.Pid;
+                ClientBounds=original.ClientBounds;
+                LookTitle=original.LookTitle;
+                Box=cropped;
+            }
+            internal void CheckClient()
+            {
+                if(ClientBounds.HasValue && (clientExpired || Desktop.Client(Target)!=ClientBounds.Value))
+                {
+                    clientExpired=true;
+                    throw new Exception("Client area changed. Take a new shot.");
+                }
+            }
+            internal void CheckTitle()
+            {
+                if(LookTitle!=null && (expired || !Desktop.CaptionIs(Target,LookTitle,true))) {
+                    expired=true;
+                    throw new Exception("The look title changed. Inspect a fresh frame.");
+                }
+            }
+            public void Check()
+            {
+                Session.CheckDesktop();
+                if (Target!=IntPtr.Zero && (Desktop.ProcessOf(Target)!=Pid || Desktop.Bounds(Target)!=Bounds))
+                    throw new Exception("Window moved during capture. Take a new shot.");
+                CheckClient();
+                CheckTitle();
+            }
+            public void Copy(Bitmap image,bool uncovered=false)
+            {
+                Check();
+                if(uncovered) CheckUncovered(this);
+                using (var g = Graphics.FromImage(image))
+                    g.CopyFromScreen(Box.Location,Point.Empty,Box.Size,CopyPixelOperation.SourceCopy);
+                Check();
+                if(uncovered) CheckUncovered(this);
+            }
+            public Bitmap Buffer() { return new Bitmap(Box.Width,Box.Height,PixelFormat.Format24bppRgb); }
+        }
+
+        sealed class Baseline
+        {
+            public readonly Region Area;
+            public readonly Changes Grid;
+            public Baseline(Region a,Changes grid) { Area=a; Grid=grid; }
+        }
+        static Baseline mark,snapshot;
+
+        public static void Mark(Map a,bool changed)
+        {
+            mark=null;
+            var area=new Region(a,changed);
+            using (var image=area.Buffer())
+            {
+                area.Copy(image);
+                mark=new Baseline(area,new Changes(image,area.Box.Location));
+            }
+        }
+        static void CheckUncovered(Region area,bool screenshot=false)
+        {
+            if(area.Target==IntPtr.Zero || Desktop.Foreground()!=area.Target || !Desktop.IsWindowEnabled(area.Target)
+                || Desktop.Client(area.Target)!=area.Box || !Desktop.OnDisplays(area.Box))
+                throw new Exception("Expected a visible, unobstructed foreground client. Inspect the window.");
+            var popup=Desktop.ActivePopup(area.Target);
+            if(popup!=IntPtr.Zero)
+                throw new Exception("Owned popup "+popup+" is active. Inspect the dialog before continuing.");
+            var cover=Desktop.CoveringWindow(area.Target,area.Box,screenshot);
+            if(cover!=IntPtr.Zero)
+                throw new Exception("Client covered by window "+cover+". Inspect the obstruction before retrying.");
+        }
+        public static object Text(Map a,bool changed)
+        {
+            var area=new Region(a,changed);
+            bool retained=a.ContainsKey("frame") && area.Target!=IntPtr.Zero && !changed && Desktop.HasFrame(frame);
+            using (var image=retained ? Desktop.CopyFrame(frame,area.Target,area.Box) : area.Buffer())
+            {
+                bool guard=a.ContainsKey("uncovered") && (bool)a["uncovered"];
+                if(guard) CheckUncovered(area);
+                if(!retained) area.Copy(image);
+                var result=ReadText.Read(image,area.Box,a);
+                area.Check();
+                if(guard) CheckUncovered(area);
+                return result;
+            }
+        }
+        // One located target in screen pixels. X and Y are where to click.
+        // Box can be larger, for example around a hollow shape.
+        internal sealed class Spot
+        {
+            internal int X,Y,Area;
+            internal Rectangle Box;
+            internal string Text;
+        }
+
+        // Convert a spot to the current frame. Pair maps x and y back to it.
+        static Map InFrame(Spot spot)
+        {
+            double sx=pixels.Width/(double)source.Width,sy=pixels.Height/(double)source.Height;
+            var row=new Map();
+            if(spot.Text!=null) row["text"]=spot.Text;
+            row["x"]=(int)((spot.X-source.X+0.5)*sx);
+            row["y"]=(int)((spot.Y-source.Y+0.5)*sy);
+            row["w"]=Math.Max(1,(int)Math.Round(spot.Box.Width*sx));
+            row["h"]=Math.Max(1,(int)Math.Round(spot.Box.Height*sy));
+            if(spot.Area>0) row["area"]=spot.Area;
+            return row;
+        }
+
+        // The supplied frame is the latest one and still describes this unmoved
+        // client. Its pixels can be out of date, but its coordinates are not.
+        static bool IsLatest(Map a,Region area)
+        {
+            if(!a.ContainsKey("frame") || Opt.Num(a,"frame",1,int.MaxValue)!=frame || snapshot==null ||
+                owner!=area.Target || ownerPid!=area.Pid || ownerBounds!=area.Bounds) return false;
+            RequireFrame(a);
+            return true;
+        }
+
+        // Search region in screen pixels, clamped to the client. Coordinates
+        // belong to the supplied frame, or to the client without one.
+        static Rectangle SearchRegion(Map a,Region area,bool latest)
+        {
+            if(a.ContainsKey("frame") && !latest)
+                throw new Exception("Stale screenshot. Omit frame, or use the latest one for this region.");
+            var box=RegionBox(a);
+            var size=latest ? pixels : area.Box.Size;
+            int x=Math.Min(size.Width,Opt.Num(box,"x",0,int.MaxValue)),y=Math.Min(size.Height,Opt.Num(box,"y",0,int.MaxValue));
+            int w=Math.Min(size.Width-x,Opt.Num(box,"w",1,int.MaxValue)),h=Math.Min(size.Height-y,Opt.Num(box,"h",1,int.MaxValue));
+            if(w<=0 || h<=0) throw new Exception("Empty search region.");
+            if(!latest) return new Rectangle(area.Box.X+x,area.Box.Y+y,w,h);
+            return Rectangle.Intersect(area.Box,Area(new Map{{"frame",frame},{"x",x},{"y",y},{"w",w},{"h",h}},area));
+        }
+
+        // Capture the client and publish it as a 1:1 frame without encoding an
+        // image. Return the requested part of the same pixels.
+        static Bitmap Observe(Region area,Rectangle part)
+        {
+            DwmFlush();
+            var full=area.Buffer();
+            try
+            {
+                Session.CheckDisplay();
+                VerifyLive(area);
+                area.Copy(full);
+                VerifyLive(area);
+                // There is no JPEG for a later refresh to compare with.
+                Publish(area,full,new Changes(full,area.Box.Location),full.Size,new byte[0]);
+                if(part!=area.Box)
+                {
+                    part.Offset(-area.Box.X,-area.Box.Y);
+                    return full.Clone(part,full.PixelFormat);
+                }
+                var whole=full;
+                full=null;
+                return whole;
+            }
+            finally { if(full!=null) full.Dispose(); }
+        }
+
+        // Locate text, a color or a remembered icon without input. The result
+        // names a frame, so a guarded click can use its x and y unchanged.
+        internal static void FindVisual(Map a,Map response)
+        {
+            if(Live.Active) throw new Exception("findVisual needs a snapshot session.");
+            bool ocr=a.ContainsKey("text"),blob=a.ContainsKey("color"),icon=a.ContainsKey("icon");
+            if((ocr ? 1 : 0)+(blob ? 1 : 0)+(icon ? 1 : 0)!=1) throw new Exception("Choose one of text, color or icon.");
+            bool unique=a.ContainsKey("unique") && (bool)a["unique"];
+            var area=ClientRegion(Desktop.Window(a));
+            bool latest=IsLatest(a,area),reuse=latest && Desktop.HasUntouchedFrame(frame);
+            // A recapture must keep the title guard and the crop of the frame it replaces.
+            if(latest && snapshot.Area.LookTitle!=null)
+                area=new Region(new Map{{"window",area.Target.ToInt32()},{"crop","client"},{"lookTitle",snapshot.Area.LookTitle}},false);
+            var crop=latest ? Rectangle.Intersect(source,area.Box) : area.Box;
+            var view=reuse ? crop : area.Box;
+            var scan=a.ContainsKey("region") ? SearchRegion(a,area,latest) : crop;
+            if(scan.Width<=0 || scan.Height<=0) throw new Exception("Empty search region.");
+            // Reject bad options before a new frame replaces the caller's.
+            string text=null,name=null;
+            var rule=new ColorRule();
+            if(ocr)
+            {
+                text=string.Join(" ",Opt.Str(a,"text").Split((char[])null,StringSplitOptions.RemoveEmptyEntries));
+                if(text.Length==0) throw new Exception("Expected visible text.");
+                if(scan.Width<16 || scan.Height<16) throw new Exception("OCR region too small. Search at least 16 by 16 pixels.");
+            }
+            else if(blob) rule.Seed(a,area,scan);
+            else Desktop.RequireIcon(name=Opt.Str(a,"icon"),area);
+
+            // An icon patch extends beyond a region that only holds its point.
+            var part=icon ? view : scan;
+            List<Spot> spots;
+            using(var image=reuse ? Desktop.CopyFrame(frame,area.Target,part) : Observe(area,part))
+            {
+                if(ocr) spots=ReadText.Find(image,scan,text);
+                else if(icon) spots=Desktop.FindPatch(name,area,image,view,scan);
+                else
+                {
+                    spots=new List<Spot>();
+                    // Always sample finely enough to notice a comparable rival.
+                    var best=rule.Find(Raw(image),scan,-1,true);
+                    if(best.HasValue) spots.Add(ToSpot(best.Value));
+                    if(rule.Ambiguous) spots.Add(ToSpot(rule.Rival));
+                }
+            }
+            area.Check();
+            bool several=spots.Count>1,found=spots.Count>0 && !(unique && several);
+            var result=new Map{{"found",found},{"source",ocr ? "ocr" : blob ? "blob" : "icon"}};
+            if(found) foreach(var pair in InFrame(spots[0])) result[pair.Key]=pair.Value;
+            result["frame"]=frame;
+            result["width"]=pixels.Width;
+            result["height"]=pixels.Height;
+            if(!blob) result["matches"]=spots.Count;
+            if(blob || !found) result["ambiguous"]=several;
+            if(!found && several) result["candidates"]=spots.Take(6).Select(InFrame).ToList();
+            response["findVisual"]=result;
+        }
+        static Spot ToSpot(Blob b) { return new Spot {X=b.X,Y=b.Y,Box=b.Box,Area=b.Count}; }
+
+        public static object Watch(Map a,List<object> results)
+        {
+            bool byFrame=a.ContainsKey("frame");
+            if (byFrame) RequireFrame(a);
+            var baseline=byFrame ? snapshot : mark;
+            if (baseline==null) throw new Exception("Use mark before the action, or watch the latest frame.");
+            if (!byFrame) mark=null;
+            var region=baseline.Area;
+            string output=Opt.Str(a,"output","shot");
+            int ms=Opt.Num(a,"ms",50,5000,2000);
+            int settle=Opt.Num(a,"settle",0,750,Math.Min(150,ms/2));
+            int pad=Opt.Num(a,"pad",0,500,48);
+            long since=0;
+            Changes previous=null;
+            bool inspected=false;
+            bool waitForText=output=="ocr" && Opt.Str(a,"title","").Length!=0;
+            var clock=Stopwatch.StartNew();
+            DwmFlush();
+            using (var current=region.Buffer())
+            {
+                var poll=new Changes.Poll(current.Size,region.Box.Location);
+                while (true)
+                {
+                    region.Copy(current);
+                    var next=poll.Sample(current);
+                    var diff=baseline.Grid.Diff(next);
+                    if (diff.IsEmpty) previous=null;
+                    else
+                    {
+                        if (previous==null || previous.HasChanges(next))
+                        {
+                            since=clock.ElapsedMilliseconds;
+                            inspected=false;
+                        }
+                        previous=next;
+                        if (!inspected && clock.ElapsedMilliseconds-since >= settle)
+                        {
+                            if(output=="regions")
+                            {
+                                region.Check();
+                                var view=byFrame ? pixels : current.Size;
+                                var boxes=baseline.Grid.Regions(next,view);
+                                var union=Rectangle.FromLTRB((int)((long)diff.Left*view.Width/current.Width),
+                                    (int)((long)diff.Top*view.Height/current.Height),
+                                    (int)Math.Ceiling(diff.Right*(double)view.Width/current.Width),
+                                    (int)Math.Ceiling(diff.Bottom*(double)view.Height/current.Height));
+                                results.Add(new {changed=true,waitedMs=clock.ElapsedMilliseconds,regions=boxes,
+                                    box=Desktop.Box(union),bounds=Desktop.Box(new Rectangle(region.Box.X+diff.X,region.Box.Y+diff.Y,diff.Width,diff.Height))});
+                                return null;
+                            }
+                            var details=new {changed=true,waitedMs=clock.ElapsedMilliseconds,
+                                bounds=Desktop.Box(new Rectangle(region.Box.X+diff.X,region.Box.Y+diff.Y,diff.Width,diff.Height))};
+                            if (output=="none") { results.Add(details); return null; }
+                            var full=new Rectangle(Point.Empty,current.Size);
+                            diff.Inflate(pad,pad);
+                            diff.Intersect(full);
+                            if (Opt.Str(a,"crop","changed")=="full" || diff.Width*(long)diff.Height >= .75*current.Width*current.Height)
+                                diff=full;
+                            var area=new Region(region,new Rectangle(region.Box.X+diff.X,region.Box.Y+diff.Y,diff.Width,diff.Height));
+                            using (var part=diff==full?null:current.Clone(diff,PixelFormat.Format24bppRgb))
+                            {
+                                area.Check();
+                                if (output=="shot")
+                                {
+                                    results.Add(details);
+                                    return Encode(a,area,part ?? current,false,part==null ? next : null);
+                                }
+                                var reading=ReadText.Read(part ?? current,area.Box,a);
+                                area.Check();
+                                if (!waitForText || reading.lines.Count!=0)
+                                {
+                                    results.Add(details); results.Add(reading); return null;
+                                }
+                                // A hover or intermediate loading state can settle before the answer.
+                                // Only retry recognition when the pixels change again.
+                                inspected=true;
+                            }
+                        }
+                    }
+                    long now=clock.ElapsedMilliseconds;
+                    long remaining=ms-now;
+                    if (remaining<=0) break;
+                    long delay=previous==null ? 45 : 30;
+                    if(previous!=null && !inspected) delay=Math.Min(delay,Math.Max(0,since+settle-now));
+                    Session.Pause((int)Math.Min(remaining,delay));
+                }
+            }
+            if (waitForText)
+            {
+                results.Add(new {changed=previous!=null,matched=false,waitedMs=clock.ElapsedMilliseconds});
+                throw new TimeoutException("Expected OCR text did not appear before timeout. Inspect before continuing. Do not repeat the action.");
+            }
+            results.Add(new {changed=false, waitedMs=clock.ElapsedMilliseconds});
+            throw new TimeoutException("No stable visible change before timeout. Inspect before continuing. Do not repeat the action.");
+        }
+
+        // Owned by one batch, solely for a client shot immediately after a
+        // foreground wait. The final quiet sample and its grid describe the
+        // same pixels. Never cache these between requests or save them as PNG.
+        internal sealed class Settled : IDisposable
+        {
+            internal readonly Region Area;
+            internal readonly Changes Grid;
+            internal Bitmap Image;
+            readonly long captured;
+            internal Settled(Region area,Bitmap image,Changes grid,long time)
+            {
+                Area=area; Image=image; Grid=grid; captured=time;
+            }
+            internal bool Matches(Map a)
+            {
+                if(Image==null || !a.ContainsKey("window") || a.ContainsKey("control") ||
+                   Opt.Str(a,"crop","full")!="client" || Desktop.Window(a)!=Area.Target) return false;
+                Area.Check();
+                if(Desktop.IsSettling(Area.Target,Area.Pid))
+                    throw new Exception("Window changed after settling. Inspect before continuing.");
+                // Recompute the crop for a clipped or resized client. A delayed
+                // consumer must also sample again even in the same batch.
+                return Desktop.Client(Area.Target)==Area.Box &&
+                       Stopwatch.GetTimestamp()-captured<=Stopwatch.Frequency/60;
+            }
+            public void Dispose()
+            {
+                if(Image!=null) { Image.Dispose(); Image=null; }
+            }
+        }
+
+        // Foreground can return before the app finishes painting an import or
+        // dismissing a dialog. Observe locally without consuming a mark or frame.
+        public static Settled Settle(IntPtr host,int ms,int quiet,bool beforeShot=false)
+        {
+            if(quiet<=0) return null;
+            var clock=Stopwatch.StartNew();
+            var area=new Region(new Map{{"window",host.ToInt32()},{"crop","client"}},true);
+            Changes previous=null;
+            long since=0;
+            var image=area.Buffer();
+            try
+            {
+                var poll=new Changes.Poll(image.Size,area.Box.Location);
+                while(true)
+                {
+                    area.Check();
+                    Changes next=null;
+                    long captured=0;
+                    if(!Desktop.IsSettling(host,area.Pid))
+                    {
+                        area.Copy(image);
+                        captured=Stopwatch.GetTimestamp();
+                        next=poll.Sample(image);
+                        if(Desktop.IsSettling(host,area.Pid)) next=null;
+                    }
+                    long now=clock.ElapsedMilliseconds;
+                    if(next==null || previous==null || previous.HasChanges(next))
+                        since=now;
+                    else if(now-since>=quiet && Desktop.Foreground()==host)
+                    {
+                        if(!beforeShot) return null;
+                        var result=new Settled(area,image,next,captured);
+                        image=null; // Ownership moves to Session.Execute until its finally block.
+                        return result;
+                    }
+                    if(now>=ms) break;
+                    previous=next;
+                    // Confirm the quiet interval at its deadline rather than
+                    // sleeping through it for another entire polling period.
+                    long delay=next==null ? 40 : Math.Min(40,Math.Max(1,since+quiet-now));
+                    Session.Pause((int)Math.Min(ms-now,delay));
+                }
+            }
+            finally { if(image!=null) image.Dispose(); }
+            throw new TimeoutException("Window did not settle. Inspect the current result before continuing.");
+        }
+
+        static void RequireForeground(Region area)
+        {
+            area.Check();
+            if(area.Target==IntPtr.Zero || Desktop.Foreground()!=area.Target || Desktop.Client(area.Target)!=area.Box)
+                throw new Exception("PNG needs the whole visible client area of the foreground window.");
+            CheckUncovered(area,true);
+        }
+
+        static void CopyBitmapToClipboard(Bitmap bmp, Action onDispatch)
+        {
+            var clone=(Bitmap)bmp.Clone();
+            ClipboardWriter.Write(delegate { return clone; },null,null,onDispatch,clone);
+        }
+
+        static string SavePng(Region area,Bitmap full)
+        {
+            using(var png=new MemoryStream())
+            {
+                full.Save(png,ImageFormat.Png);
+                var folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Nassimdive","Captures");
+                Directory.CreateDirectory(folder);
+                string path=Path.Combine(folder,Guid.NewGuid().ToString("N")+".png");
+                RequireForeground(area);
+                using(var file=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+                    png.WriteTo(file);
+                return path;
+            }
+        }
+
+        // A lookup starts with a private identity check, followed by a fresh
+        // task scan. No image is delivered or usable for pointer coordinates.
+        static object LookupGuard(Map a, bool changed)
+        {
+            if (!(a["lookupGuard"] is bool) || !(bool)a["lookupGuard"] ||
+                !a.ContainsKey("window") || !a.ContainsKey("lookPid") || Opt.Str(a,"crop","")!="client" ||
+                a.Keys.Any(k=>k!="op" && k!="window" && k!="lookPid" && k!="lookTitle" &&
+                              k!="crop" && k!="lookupGuard" && k!="max"))
+                throw new Exception("Expected a guarded client lookup.");
+            Opt.Num(a,"max",128,4096,1024);
+            var area=new Region(a,changed);
+            // A change during a PID, title or bounds read also invalidates
+            // the client. Check the foreground and client after each scan.
+            for(int pass=0;pass<2;pass++)
+            {
+                area.Check();
+                if(Desktop.Foreground()!=area.Target || !Desktop.IsWindowEnabled(area.Target) ||
+                   Desktop.ActivePopup(area.Target)!=IntPtr.Zero || Area(a,area)!=area.Box)
+                    throw new Exception("The foreground client changed during lookup. Inspect again.");
+                area.CheckClient();
+            }
+            return new {lookupGuard=++frame,window=area.Target.ToInt64(),pid=area.Pid,
+                        bounds=Desktop.Box(area.Bounds),client=Desktop.Box(area.Box)};
+        }
+
+        public static object Take(Map a, bool changed,List<object> results,Settled settled=null,Desktop.WindowIdentity? verified=null,
+                                  Action onDispatch=null)
+        {
+            // Even a failed private lookup invalidates the old image.
+            // Mark/Watch baselines are separate from coordinate frames.
+            bool lookup=a.ContainsKey("lookupGuard"), evidence=a.ContainsKey("uncovered");
+            if(lookup || evidence)
+            {
+                ClearSnapshot();
+                Desktop.ForgetFrame();
+            }
+            if(evidence && (!(a["uncovered"] is bool) || !(bool)a["uncovered"] ||
+               settled!=null || Live.Active || Opt.Str(a,"crop","")!="client" ||
+               !a.ContainsKey("window") || !a.ContainsKey("lookPid") ||
+               a.Keys.Any(k=>k!="op" && k!="window" && k!="lookPid" && k!="lookTitle" &&
+                             k!="crop" && k!="uncovered" && k!="max")))
+                throw new Exception("Expected guarded client evidence.");
+            if(lookup)
+            {
+                if(settled!=null || Live.Active) throw new Exception("A lookup needs a snapshot session.");
+                results.Add(LookupGuard(a,changed));
+                return null;
+            }
+            bool save=a.ContainsKey("png") && (bool)a["png"];
+            bool copy=a.ContainsKey("copyToClipboard") && (bool)a["copyToClipboard"];
+            bool showGrid=a.ContainsKey("grid") && (bool)a["grid"];
+            if(settled!=null)
+            {
+                if(!save && !copy && settled.Matches(a))
+                    return Encode(a,settled.Area,settled.Image,false,settled.Grid,showGrid);
+                settled.Dispose();
+            }
+            var area=new Region(a,changed,verified);
+            var client=area;
+            if(save && copy && (a.ContainsKey("control") || a.ContainsKey("x")))
+            {
+                // Guard the entire foreground client even when exporting a subset.
+                var target=area.Target==IntPtr.Zero ? Desktop.Foreground() : area.Target;
+                client=new Region(new Map{{"window",target.ToInt32()},{"crop","client"}},false);
+                if(!client.Box.Contains(area.Box))
+                    throw new Exception("PNG crop must be inside the foreground client.");
+            }
+            using (var full=area.Buffer())
+            {
+                if(save) RequireForeground(client);
+                area.Copy(full,evidence);
+                if(save || copy)
+                {
+                    var result=new Map{{"width",full.Width},{"height",full.Height}};
+                    if(save)
+                    {
+                        RequireForeground(client);
+                        result["png"]=SavePng(client,full);
+                    }
+                    if(copy)
+                    {
+                        CopyBitmapToClipboard(full,onDispatch);
+                        result["clipboardCopied"]=true;
+                    }
+                    results.Add(result);
+                }
+                return Encode(a,area,full,a.ContainsKey("frame") && !a.ContainsKey("x"),showGrid:showGrid);
+            }
+        }
+        static void GridLabel(Graphics g,Font font,Brush chip,Brush ink,StringFormat format,
+                              Size size,int value,bool horizontal)
+        {
+            string text=value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            SizeF measured=g.MeasureString(text,font);
+            int w=(int)Math.Ceiling(measured.Width)+6, h=(int)Math.Ceiling(measured.Height)+2;
+            if(w>size.Width || h>size.Height) return;
+            int x=horizontal ? Math.Min(value-w/2,size.Width-w) : 0;
+            int y=horizontal ? 0 : Math.Min(value-h/2,size.Height-h);
+            using(var path=new GraphicsPath())
+            {
+                path.AddArc(x,y,h,h,90,180);
+                path.AddArc(x+w-h,y,h,h,270,180);
+                path.CloseFigure();
+                g.FillPath(chip,path);
+            }
+            g.DrawString(text,font,ink,new RectangleF(x,y,w,h),format);
+        }
+
+        static void DrawGrid(Bitmap image)
+        {
+            Size size=image.Size;
+            int step=size.Width<500 ? 50 : 100;
+            using(var g=Graphics.FromImage(image))
+            using(var shadow=new Pen(Color.FromArgb(85,0,0,0)))
+            using(var line=new Pen(Color.FromArgb(135,130,240,255)))
+            using(var font=new Font("Consolas",12,FontStyle.Bold,GraphicsUnit.Pixel))
+            using(var chip=new SolidBrush(Color.FromArgb(190,8,18,28)))
+            using(var ink=new SolidBrush(Color.White))
+            using(var format=new StringFormat { Alignment=StringAlignment.Center, LineAlignment=StringAlignment.Center })
+            {
+                // Integer hairlines in frame coordinates. Half steps only mark the edges.
+                g.SmoothingMode=SmoothingMode.None;
+                for(int x=50;x<size.Width;x+=50)
+                {
+                    int end=x%step==0 ? size.Height-1 : 7;
+                    g.DrawLine(shadow,x+1,0,x+1,end);
+                    g.DrawLine(line,x,0,x,end);
+                }
+                for(int y=50;y<size.Height;y+=50)
+                {
+                    int end=y%step==0 ? size.Width-1 : 7;
+                    g.DrawLine(shadow,0,y+1,end,y+1);
+                    g.DrawLine(line,0,y,end,y);
+                }
+                g.SmoothingMode=SmoothingMode.AntiAlias;
+                g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                for(int x=step;x<size.Width;x+=step)
+                    GridLabel(g,font,chip,ink,format,size,x,true);
+                for(int y=step;y<size.Height;y+=step)
+                    GridLabel(g,font,chip,ink,format,size,y,false);
+            }
+        }
+
+        static void DrawMarks(Bitmap image,Map a,Region area,Changes grid)
+        {
+            System.Collections.IEnumerable boxes;
+            if(a.ContainsKey("boxes")) boxes=(System.Collections.IEnumerable)a["boxes"];
+            else
+            {
+                var prior=mark!=null && mark.Area.Box==area.Box && mark.Area.Target==area.Target &&
+                    mark.Area.Pid==area.Pid ? mark : snapshot;
+                if(prior==null || prior.Area.Box!=area.Box || prior.Area.Target!=area.Target || prior.Area.Pid!=area.Pid) return;
+                boxes=prior.Grid.Regions(grid,image.Size);
+            }
+            using(var g=Graphics.FromImage(image))
+            using(var font=new Font("Segoe UI",13,FontStyle.Bold,GraphicsUnit.Pixel))
+            using(var format=new StringFormat {Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center})
+            {
+                g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.SmoothingMode=SmoothingMode.None;
+                var badges=new List<Rectangle>();
+                var targets=new List<Rectangle>();
+                foreach(object raw in boxes)
+                {
+                    var box=raw as Map;
+                    if(box==null)
+                    {
+                        var tuple=(System.Collections.IList)raw;
+                        box=new Map{{"x",tuple[0]},{"y",tuple[1]},{"w",tuple[2]},{"h",tuple[3]}};
+                    }
+                    int x=Opt.Num(box,"x",0,image.Width-1),y=Opt.Num(box,"y",0,image.Height-1);
+                    int w=Opt.Num(box,"w",1,image.Width-x),h=Opt.Num(box,"h",1,image.Height-y);
+                    targets.Add(new Rectangle(x,y,w,h));
+                    if(targets.Count==99) break;
+                }
+                foreach(var target in targets)
+                {
+                    g.DrawRectangle(Pens.Yellow,target.X,target.Y,target.Width-1,target.Height-1);
+                    var badge=PlaceBadge(target,image.Size,badges);
+                    badges.Add(badge);
+                    int x=badge.X+badge.Width/2,y=badge.Y+badge.Height/2;
+                    g.DrawLine(Pens.Yellow,x,y,Math.Max(target.Left,Math.Min(x,target.Right-1)),
+                        Math.Max(target.Top,Math.Min(y,target.Bottom-1)));
+                }
+                // Draw labels last so subsequent boxes and leaders cannot overwrite the digits.
+                int id=0;
+                foreach(var badge in badges)
+                {
+                    g.FillRectangle(Brushes.Black,badge);
+                    g.DrawRectangle(Pens.Yellow,badge.X,badge.Y,badge.Width-1,badge.Height-1);
+                    g.DrawString((++id).ToString(System.Globalization.CultureInfo.InvariantCulture),font,Brushes.White,badge,format);
+                }
+            }
+        }
+
+        static Rectangle PlaceBadge(Rectangle target,Size size,List<Rectangle> used)
+        {
+            const int w=26,h=20;
+            int left=Math.Min(target.Left,size.Width-w),top=Math.Max(0,target.Top-h-1);
+            if(size.Width>=w && size.Height>=h)
+            {
+                // Try progressively wider rings, clamping at the frame edges.
+                for(int radius=0;radius<=used.Count+1;radius++)
+                for(int dy=-radius;dy<=radius;dy++)
+                for(int dx=-radius;dx<=radius;dx++)
+                {
+                    if(Math.Max(Math.Abs(dx),Math.Abs(dy))!=radius) continue;
+                    var candidate=new Rectangle(Math.Max(0,Math.Min(size.Width-w,left+dx*(w+1))),
+                        Math.Max(0,Math.Min(size.Height-h,top+dy*(h+1))),w,h);
+                    if(!used.Exists(candidate.IntersectsWith)) return candidate;
+                }
+            }
+            throw new Exception("Frame too small for distinct marks. Increase max or use fewer boxes.");
+        }
+
+        // Make one verified view the latest coordinate frame.
+        static void Publish(Region area,Bitmap full,Changes grid,Size view,byte[] digest)
+        {
+            var next=new Baseline(area,grid);
+            Desktop.NoteFrame(frame+1,area.Target,area.Pid,area.Bounds,area.Box,full);
+            lastDigest=digest;
+            owner=area.Target;
+            ownerBounds=area.Bounds;
+            ownerPid=area.Pid;
+            snapshot=next;
+            source=area.Box;
+            pixels=view;
+            ++frame;
+        }
+
+        static object Encode(Map a,Region area,Bitmap full,bool refresh,Changes grid=null,bool showGrid=false)
+        {
+            Rectangle r=area.Box;
+            int max = Opt.Num(a,"max",128,4096,refresh ? Math.Max(pixels.Width,pixels.Height) : 1440);
+            double scale = Math.Min(1, max / (double)Math.Max(r.Width,r.Height));
+            int w = Math.Max(1,(int)Math.Round(scale * r.Width)), h = Math.Max(1,(int)Math.Round(scale * r.Height));
+            bool marks=a.ContainsKey("marks") && (bool)a["marks"];
+            // Keep full pristine for change detection and visual memory, even at 1:1.
+            using (var small = scale < 1 ? new Bitmap(w,h,PixelFormat.Format24bppRgb) : showGrid || marks ? (Bitmap)full.Clone() : null)
+            using (var encoded = new MemoryStream())
+            using (var options = new EncoderParameters(1))
+            {
+                if (scale < 1)
+                using (var g = Graphics.FromImage(small))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.SmoothingMode=SmoothingMode.HighQuality;
+                    g.DrawImage(full, new Rectangle(0,0,w,h));
+                }
+                if (showGrid) DrawGrid(small);
+                if(marks) DrawMarks(small,a,area,grid=grid ?? new Changes(full,r.Location));
+                Session.Check();
+                options.Param[0] = new EncoderParameter(Encoder.Quality,(long)Opt.Num(a,"quality",40,95,85));
+                (small ?? full).Save(encoded,Jpeg,options);
+                if (encoded.Length > 7000000) throw new Exception("Image too large. Reduce max.");
+                // Compare encoded views by digest. Visual memory separately keeps
+                // at most one bounded foreground source frame.
+                byte[] digest;
+                using (var sha = new SHA256Cng())
+                    digest = sha.ComputeHash(encoded.GetBuffer(),0,(int)encoded.Length);
+                area.CheckClient();
+                if (refresh && digest.SequenceEqual(lastDigest))
+                    return new {frame=frame,window=owner.ToInt64(),bounds=Desktop.Box(r),width=w,height=h,unchanged=true};
+                Publish(area,full,grid ?? new Changes(full,r.Location),new Size(w,h),digest);
+                return new {frame=frame,window=owner.ToInt64(),guide=Desktop.Guide(owner,ownerPid),bounds=Desktop.Box(r),width=w,height=h,data=Convert.ToBase64String(encoded.GetBuffer(),0,(int)encoded.Length)};
+            }
+        }
+    }
+}

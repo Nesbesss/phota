@@ -1,0 +1,141 @@
+// Everything on the screen is a square, and squares are drawn here.
+// This file is compiled when the app starts, so you can change it without any extra tools.
+#include <metal_stdlib>
+using namespace metal;
+
+struct View { float2 size; float scale; float unused; };
+
+struct Quad {
+    packed_float2 center, size;      // points
+    uint color, average;             // before its picture is there; the average colour of the picture
+    float aspect, detail;            // the shape of the picture; how far it has developed
+    uint cell, sharp;                // where its small and its bigger picture are
+    float sharpness, corner;         // how far the bigger picture has come in; the height of a corner step
+    float light;                     // 1 as it is, less when it's only a backdrop
+};
+
+struct QuadOut {
+    float4 position [[position]];
+    float2 local;
+    float2 size [[flat]], crop [[flat]];
+    float4 color [[flat]], average [[flat]];
+    float detail [[flat]], sharpness [[flat]], corner [[flat]], light [[flat]];
+    uint cell [[flat]], sharp [[flat]];
+};
+
+static float4 onScreen(float2 at, float2 size) { return float4(at / size * float2(2, -2) + float2(-1, 1), 0, 1); }
+
+vertex QuadOut quad_v(uint v [[vertex_id]], uint i [[instance_id]], constant View &view [[buffer(0)]], const device Quad *quads [[buffer(1)]]) {
+    Quad q = quads[i];
+    QuadOut o;
+    o.local = float2(v & 1, v >> 1);
+    o.size = q.size;
+    o.position = onScreen(float2(q.center) + (o.local - 0.5) * o.size, view.size);
+    float shape = o.size.x / o.size.y;
+    o.crop = q.aspect > shape ? float2(shape / q.aspect, 1) : float2(1, q.aspect / shape);
+    o.color = unpack_unorm4x8_to_float(q.color);
+    o.average = unpack_unorm4x8_to_float(q.average);
+    o.detail = q.detail; o.sharpness = q.sharpness; o.corner = q.corner; o.light = q.light;
+    o.cell = q.cell; o.sharp = q.sharp;
+    return o;
+}
+
+// Corners like stairs: three pixels are missing from each.
+static bool isCut(float2 p, float2 size, float step) {
+    if (step <= 0) return false;
+    float2 q = floor(min(p, size - p) / step);
+    return q.x + q.y < 2;
+}
+
+constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
+constexpr sampler blocky(filter::nearest, address::clamp_to_edge);
+
+// Small pictures share big sheets, 64 by 64 of them on each. Stay half a dot inside your own.
+static float4 small(array<texture2d<float>, 32> sheets, uint cell, float2 uv, float lod) {
+    lod = clamp(lod, 0.0, 4.0);
+    float half_dot = 0.5 * exp2(ceil(lod)) / 64;
+    uv = clamp(uv, half_dot, 1 - half_dot);
+    return sheets[cell >> 12].sample(smooth, (float2(cell & 63, cell >> 6 & 63) + uv) / 64, level(lod));
+}
+
+fragment float4 quad_f(QuadOut in [[stage_in]], constant View &view [[buffer(0)]],
+                       array<texture2d<float>, 32> sheets [[texture(0)]],
+                       texture2d_array<float> medium [[texture(32)]], texture2d_array<float> large [[texture(33)]]) {
+    float2 p = in.local * in.size;
+    if (isCut(p, in.size, in.corner)) discard_fragment();
+    if (in.detail <= 0) return float4(in.color.rgb * in.light, 1);
+
+    // How many big pixels there are across: 1, 2, 4 and so on, up to 64 for the small picture and then on to the real one.
+    float steps = in.detail < 1 ? floor(in.detail * 7) : 6;
+    bool isSharp = steps == 6 && in.sharpness > 0;
+    if (isSharp) steps += floor(in.sharpness * 4);
+    if (steps < 1) return float4(mix(in.color, in.average, saturate(in.detail * 7)).rgb * in.light, 1);
+    float shorter = min(in.size.x, in.size.y), pixels = shorter * view.scale, blocks = exp2(steps);
+    bool whole = blocks * 1.5 > pixels || steps >= 10;
+    float2 local = whole ? in.local : (floor(p / shorter * blocks) + 0.5) * shorter / blocks / in.size;
+    float2 uv = 0.5 + (local - 0.5) * in.crop;
+    float across = min(in.crop.x, in.crop.y) / (whole ? pixels : blocks);     // the part of the picture under one of them
+
+    float4 c;
+    if (isSharp) {
+        uint slice = in.sharp & 0xffff;
+        c = in.sharp >> 16 == 1 ? medium.sample(smooth, uv, slice, level(log2(max(1.0, 256 * across)))) : large.sample(smooth, uv, slice, level(log2(max(1.0, 512 * across))));
+    } else {
+        c = small(sheets, in.cell & 0x7fffffff, uv, log2(max(1.0, 64 * across)));
+    }
+
+    // Videos carry a small ticket with a play sign.
+    if (in.cell >> 31 && shorter > 46) {
+        float dot = shorter > 120 ? 2 : 1;
+        float2 t = floor(float2(p.x, in.size.y - p.y) / dot) - 5;
+        if (all(t >= 0) && all(t < float2(11, 11)) && !isCut(t + 0.5, 11, 1)) {
+            float row = abs(t.y - 5);
+            return t.x >= 4 && t.x < 7.5 - row && row < 4 ? float4(0.05, 0.07, 0.063, 1) : float4(float3(1, 0.97, 0.89) * in.light, 1);
+        }
+    }
+    return float4(c.rgb * in.light, 1);
+}
+
+// MARK: One picture
+
+struct Photo { float2 center, size; float4 turn, crop; float blocks, corner, isBlocky, light; };
+struct PhotoOut { float4 position [[position]]; float2 local; };
+
+vertex PhotoOut photo_v(uint v [[vertex_id]], constant View &view [[buffer(0)]], constant Photo &q [[buffer(1)]]) {
+    PhotoOut o;
+    o.local = float2(v & 1, v >> 1);
+    o.position = onScreen(q.center + (o.local - 0.5) * q.size, view.size);
+    return o;
+}
+
+fragment float4 photo_f(PhotoOut in [[stage_in]], constant Photo &q [[buffer(1)]], texture2d<float> picture [[texture(0)]]) {
+    float2 p = in.local * q.size;
+    if (isCut(p, q.size, q.corner)) discard_fragment();
+    float2x2 turn = float2x2(q.turn.xy, q.turn.zw);
+    if (q.isBlocky > 0) return picture.sample(blocky, in.local);
+    float4 c;
+    if (q.blocks <= 0) {
+        c = picture.sample(smooth, turn * (q.crop.xy + in.local * q.crop.zw - 0.5) + 0.5);
+    } else {
+        float side = max(q.size.x, q.size.y) / q.blocks;
+        float2 local = min((floor(p / side) + 0.5) * side / q.size, 1.0);
+        float texels = max(picture.get_width(), picture.get_height()) / q.blocks;
+        c = picture.sample(smooth, turn * (q.crop.xy + local * q.crop.zw - 0.5) + 0.5, level(log2(max(1.0, texels))));
+    }
+    return float4(c.rgb * q.light, c.a);
+}
+
+// MARK: A colour that takes over the screen
+
+struct Wipe { float4 color; float2 origin; float radius, block; };
+
+vertex float4 wipe_v(uint v [[vertex_id]]) { return float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0, 1); }
+
+fragment float4 wipe_f(float4 at [[position]], constant View &view [[buffer(0)]], constant Wipe &w [[buffer(1)]]) {
+    constexpr uchar grain[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+    float2 cell = floor(at.xy / view.scale / w.block);
+    uint2 g = uint2(cell) & 3;
+    float edge = (grain[g.y * 4 + g.x] + 0.5) / 16 * 190;
+    if (distance((cell + 0.5) * w.block, w.origin) > w.radius - edge) discard_fragment();
+    return w.color;
+}

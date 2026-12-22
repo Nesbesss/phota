@@ -1,0 +1,1465 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Automation;
+using System.Windows.Forms;
+using Map = System.Collections.Generic.Dictionary<string,object>;
+
+namespace Nassimdive
+{
+    internal static partial class Desktop
+    {
+        [StructLayout(LayoutKind.Sequential)] struct Rect { public int left, top, right, bottom; }
+        delegate bool WindowCallback(IntPtr h, IntPtr data);
+        [DllImport("user32.dll")] static extern bool EnumWindows(WindowCallback cb, IntPtr arg);
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder sb, int size);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Rect rect);
+        [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect rect);
+        [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref Point origin);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int id);
+        [DllImport("user32.dll", EntryPoint="GetForegroundWindow")] public static extern IntPtr Foreground();
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+        [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int command);
+        [DllImport("user32.dll", SetLastError=true)] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
+        [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+        [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int value, int size);
+        [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+        [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr handle);
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr h, int type, StringBuilder s, int bytes, out int length);
+        static readonly int MyId = Process.GetCurrentProcess().Id;
+
+        [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
+        [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr info,int size,out int needed);
+        [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+        [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid,uint index);
+        static int IntegrityLevel(int pid)
+        {
+            var process=OpenProcess(0x1000,false,pid);
+            if(process==IntPtr.Zero) return -1;
+            try
+            {
+                IntPtr token;
+                if(!OpenProcessToken(process,8,out token)) return -1; // TOKEN_QUERY
+                try
+                {
+                    var info=Marshal.AllocHGlobal(256);
+                    try
+                    {
+                        int needed;
+                        if(!GetTokenInformation(token,25,info,256,out needed)) return -1; // TokenIntegrityLevel
+                        var sid=Marshal.ReadIntPtr(info);
+                        int count=Marshal.ReadByte(GetSidSubAuthorityCount(sid));
+                        return count==0 ? -1 : Marshal.ReadInt32(GetSidSubAuthority(sid,(uint)(count-1)));
+                    }
+                    finally { Marshal.FreeHGlobal(info); }
+                }
+                finally { CloseHandle(token); }
+            }
+            finally { CloseHandle(process); }
+        }
+
+        static bool InputLevelAllowed(int pid)
+        {
+            int level=IntegrityLevel(pid);
+            return level>=0 && level<=IntegrityLevel(MyId);
+        }
+
+        // UIPI can discard input without a useful SendInput error. Check the
+        // destination once per gesture, before any pointer movement or key down.
+        internal static void CheckInputLevel(Point? point)
+        {
+            var hwnd=point.HasValue ? WindowFromPoint(point.Value) : Foreground();
+            int pid;
+            if(hwnd==IntPtr.Zero || GetWindowThreadProcessId(hwnd,out pid)==0)
+                throw new Exception("Cannot identify input destination.");
+            if(!InputLevelAllowed(pid))
+                throw new Exception("Input destination is elevated or its integrity level cannot be verified.");
+        }
+
+        public static bool Available()
+        {
+            var h = OpenInputDesktop(0, false, 1);
+            if (h == IntPtr.Zero) return false;
+            try
+            {
+                int used;
+                var name = new StringBuilder(128);
+                return GetUserObjectInformation(h,2,name,256,out used) && name.ToString().Equals("Default",StringComparison.OrdinalIgnoreCase);
+            }
+            finally { CloseDesktop(h); }
+        }
+
+        public static object Box(Rectangle r) { return new {x=r.X,y=r.Y,w=r.Width,h=r.Height}; }
+        public static object Displays(Rectangle[] buttons)
+        {
+            return Screen.AllScreens.Select((s,i) => new {display=i+1,primary=s.Primary,bounds=Box(s.Bounds),work=Box(s.WorkingArea),stop=Box(buttons[i])}).ToArray();
+        }
+        public static Rectangle Bounds(IntPtr h)
+        {
+            Rect r;
+            if (!GetWindowRect(h,out r)) throw new Exception("Cannot get window bounds.");
+            return Rectangle.FromLTRB(r.left,r.top,r.right,r.bottom);
+        }
+        public static Rectangle Client(IntPtr h)
+        {
+            var origin=Point.Empty;
+            Rect r;
+            if (IsIconic(h) || !GetClientRect(h,out r) || !ClientToScreen(h,ref origin))
+                throw new Exception("The window client area is unavailable.");
+            return VisibleClient(new Rectangle(origin.X,origin.Y,r.right,r.bottom));
+        }
+        public static Rectangle ControlBounds(IntPtr h, Map a)
+        {
+            var item = GetObserved(a,h);
+            var b = item.Element.Current.BoundingRectangle;
+            if (b.IsEmpty || b.Width <= 0 || b.Height <= 0) throw new Exception("Control has no visible bounds.");
+            var r = Rectangle.FromLTRB((int)Math.Floor(b.Left),(int)Math.Floor(b.Top),(int)Math.Ceiling(b.Right),(int)Math.Ceiling(b.Bottom));
+            int pad = Opt.Num(a,"pad",0,500,24);
+            r.Inflate(pad,pad);
+            r.Intersect(Bounds(h));
+            return r;
+        }
+        static int VisiblePid(IntPtr h)
+        {
+            int pid, cloaked;
+            return h != IntPtr.Zero && IsWindowVisible(h) && GetAncestor(h,2) == h &&
+                GetWindowThreadProcessId(h,out pid) != 0 && pid != MyId &&
+                (DwmGetWindowAttribute(h,14,out cloaked,4) != 0 || cloaked == 0) ? pid : 0;
+        }
+        static bool Visible(IntPtr h) { return VisiblePid(h)!=0; }
+        public static int ProcessOf(IntPtr h)
+        {
+            int pid=VisiblePid(h);
+            if (pid==0) throw new Exception("Window unavailable. Refresh windows.");
+            return pid;
+        }
+        // One validated identity per observation step. Never reuse across
+        // actions: the window can disappear or be recycled during a UIA walk.
+        internal struct WindowIdentity
+        {
+            internal readonly IntPtr Handle;
+            internal readonly int Pid;
+            internal WindowIdentity(Map a)
+            {
+                Handle=(IntPtr)Opt.Num(a,"window",1,int.MaxValue);
+                Pid=ProcessOf(Handle);
+            }
+        }
+        public static IntPtr Window(Map a)
+        {
+            return new WindowIdentity(a).Handle;
+        }
+        public static List<object> Windows(string match, out int unique, bool exact=false, int pid=0, HashSet<int> apps=null)
+        {
+            return EnumerateWindows(match,out unique,exact,pid,apps,null);
+        }
+
+        static List<object> EnumerateWindows(string match,out int unique,bool exact,int pid,HashSet<int> apps,AppSearch search)
+        {
+            int candidate=0;
+            var list=new List<object>();
+            var procNames=new Dictionary<int,string>();
+            var name=new StringBuilder(search!=null ? 32768 : exact ? Math.Max(256,match.Length+2) : 256);
+            bool complete=EnumWindows(delegate(IntPtr h,IntPtr unused) {
+                int owner=VisiblePid(h);
+                if(owner==0 || (pid!=0 && owner!=pid)) return true;
+                if(apps!=null && (!apps.Contains(owner) || GetWindow(h,4)!=IntPtr.Zero || (WindowStyle(h,-20)&0x80)!=0)) return true;
+                try
+                {
+                    var entry=new Map{{"window",h.ToInt64()},{"pid",owner}};
+                    string cls=WClass(h);
+                    if(cls.Length!=0) entry["className"]=cls;
+                    if(cls=="ApplicationFrameWindow")
+                    {
+                        string content;
+                        int app=HostedPid(h,out content);
+                        if(app>0)
+                        {
+                            entry["contentApp"]=content;
+                            entry["contentPid"]=app;
+                        }
+                    }
+                    if(search!=null && !search.Accept(entry)) return true;
+                    int length=GetWindowText(h,name,name.Capacity);
+                    if(length==0) return true;
+                    if(search!=null)
+                    {
+                        search.Found=true;
+                        if(length==name.Capacity-1) { search.Incomplete=true; return true; }
+                    }
+                    string title=name.ToString();
+                    if(exact ? !string.Equals(title,match,StringComparison.OrdinalIgnoreCase)
+                             : title.IndexOf(match,StringComparison.OrdinalIgnoreCase)<0) return true;
+                    if(ProcessOf(h)!=owner) throw new Exception("Window changed during enumeration.");
+                    string appName;
+                    if(!procNames.TryGetValue(owner,out appName))
+                    {
+                        try { using(var p=Process.GetProcessById(owner)) appName=p.ProcessName; }
+                        catch { appName=null; }
+                        procNames[owner]=appName;
+                    }
+                    entry["title"]=title;
+                    entry["bounds"]=IsIconic(h) ? null : Box(Bounds(h));
+                    if(!string.IsNullOrEmpty(appName)) entry["app"]=appName;
+                    var popup=ActivePopup(h);
+                    if(popup!=IntPtr.Zero) entry["popup"]=DialogInfo(popup);
+                    list.Add(entry);
+                    candidate=h.ToInt32();
+                }
+                catch(Exception) { if(search!=null) search.Incomplete=true; }
+                return list.Count<60;
+            },IntPtr.Zero);
+            if(!complete && search!=null) search.Incomplete=true;
+            unique=complete && list.Count==1 && (search==null || !search.Incomplete) ? candidate : 0;
+            return list;
+        }
+        public static void CheckPoint(Map a, IntPtr target)
+        {
+            var pt = new Point(Opt.Num(a,"x"),Opt.Num(a,"y"));
+            var hit = GetAncestor(WindowFromPoint(pt),2);
+            if (hit == target && target!=IntPtr.Zero && IsWindowEnabled(target)) return;
+            // Keep the refusal recognizable to guarded popup handling. Only
+            // identify a popup after proving its ownership, never by title.
+            string hint = Visible(hit) && OwnedBy(hit,target)
+                ? "Inspect owned popup window " + hit.ToInt64() + " before acting."
+                : "Inspect before acting.";
+            throw new Exception("Point is outside the requested window or covered. " + hint);
+        }
+        public static void FocusAt(Map a,IntPtr host,Func<int,int,bool> stopPoint)
+        {
+            Capture.TranslateFocus(a,host);
+            if(Foreground()==host) return;
+            int pid=ProcessOf(host);
+            var click=new Map{{"op","click"},{"x",a["x"]},{"y",a["y"]}};
+            Input.Run(click,delegate {
+                Session.CheckDesktop();
+                Capture.RequireFrame(a);
+                if(ProcessOf(host)!=pid || !IsWindowEnabled(host) || IsIconic(host) ||
+                   ActivePopup(host)!=IntPtr.Zero || !Client(host).Contains((int)click["x"],(int)click["y"]))
+                    throw new Exception("Point focus requires an enabled, visible client without a popup.");
+                CheckPoint(click,host);
+            },stopPoint);
+            WaitActive(host,pid,"",700);
+            if(ActivePopup(host)!=IntPtr.Zero) throw new Exception("Inspect the popup before further input.");
+        }
+        public static void Focus(IntPtr h)
+        {
+            if (IsIconic(h))
+            {
+                Session.CheckDesktop();
+                Session.CheckDisplay();
+                ShowWindowAsync(h,9);
+                for (int i = 0; i < 40 && IsIconic(h); i++) { Session.Check(); Thread.Sleep(10); }
+            }
+            Session.Check();
+            if (Foreground() == h) return;
+            Session.CheckDesktop();
+            Session.CheckDisplay();
+            for (int i = 0, attempts=SetForegroundWindow(h) ? 25 : 0; i < attempts; i++)
+            {
+                if (Foreground() == h) return;
+                Session.Check(); Thread.Sleep(10);
+            }
+            // Windows refuses the foreground to a process without the latest
+            // input. One tap of an unassigned virtual key (0xE8) lifts that
+            // lock without reaching any app shortcut, menu or text field.
+            Session.CheckDesktop();
+            Session.CheckDisplay();
+            keybd_event(0xE8,0,0,Input.Marker);
+            keybd_event(0xE8,0,2,Input.Marker);
+            Session.CheckDesktop();
+            Session.CheckDisplay();
+            for (int i = 0, attempts=SetForegroundWindow(h) ? 25 : 0; i < attempts; i++)
+            {
+                if (Foreground() == h) return;
+                Session.Check(); Thread.Sleep(10);
+            }
+            throw new Exception("Windows did not switch focus. Inspect the window. If visible and unblocked, use focus X Y on a neutral point in its latest frame.");
+        }
+        public static void Place(Map a)
+        {
+            IntPtr h = Window(a);
+            string mode = Opt.Str(a,"mode","bounds");
+            if (mode == "minimize" || mode == "maximize" || mode == "restore")
+            {
+                Session.CheckDesktop();
+                Session.CheckDisplay();
+                if (!ShowWindowAsync(h,mode == "minimize" ? 6 : mode == "maximize" ? 3 : 9))
+                    throw new Exception("Window state change failed.");
+                return;
+            }
+            if (mode != "bounds") throw new Exception("Expected bounds, minimize, maximize or restore.");
+            var r = new Rectangle(Opt.Num(a,"x"),Opt.Num(a,"y"),Opt.Num(a,"w",48,16384),Opt.Num(a,"h",48,16384));
+            if (!Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(new Rectangle(r.Left,r.Top,r.Width,30))))
+                throw new Exception("Keep the title bar on a display.");
+            Session.CheckDesktop();
+            Session.CheckDisplay();
+            if (!SetWindowPos(h,IntPtr.Zero,r.X,r.Y,r.Width,r.Height,0x4014))
+                throw new Exception("Could not move the window.");
+        }
+
+        static string InstalledPath(string app)
+        {
+            string path = Path.Combine(Environment.SystemDirectory,app);
+            if (!File.Exists(path))
+            {
+                path = null;
+                foreach (var hive in new[] {Microsoft.Win32.Registry.CurrentUser,Microsoft.Win32.Registry.LocalMachine})
+                using (var k = hive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\App Paths\" + app))
+                {
+                    if (k == null) continue;
+                    string p = (k.GetValue("") as string ?? "").Trim('"');
+                    if (p.Length > 3 && p[1] == ':' && p[2]=='\\' && File.Exists(p)) { path = p; break; }
+                }
+            }
+            return path!=null && path.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) ? Path.GetFullPath(path) : null;
+        }
+
+        // Public launch takes a literal installed GUI application. Only the
+        // private lookup and verified updater supply arguments. Never use a shell.
+        static object LaunchPath(string app, string path, string arguments="")
+        {
+            if(path==null) throw new Exception("App not registered. Inspect the Start menu or use a registered executable name.");
+            using (var file = new BinaryReader(File.OpenRead(path)))
+            {
+                file.BaseStream.Position = 0x3c;
+                int offset = file.ReadInt32();
+                file.BaseStream.Position = offset;
+                if (file.ReadInt32() != 0x4550) throw new Exception("Expected a Windows executable.");
+                file.BaseStream.Position = offset + 24 + 68;
+                if (file.ReadUInt16() != 2) throw new Exception("Only graphical applications can be launched.");
+            }
+            Session.CheckDesktop();
+            Session.CheckDisplay();
+            return new { launched = app, pid = StartGuiProcess(path,arguments) };
+        }
+
+        // Keep references only for the last bounded inspection. Never reuse cached
+        // coordinates, focus or enabled state when issuing input.
+        sealed class Observed
+        {
+            public AutomationElement Element;
+            public string Name;
+            public ControlType Type;
+            public IntPtr Window;
+            public int Pid;
+        }
+        static readonly Dictionary<int,Observed> controls = new Dictionary<int,Observed>();
+        static int nextControl;
+        sealed class WindowIds
+        {
+            internal int Pid;
+            internal readonly Dictionary<string,int> Ids=new Dictionary<string,int>();
+        }
+        static readonly Dictionary<IntPtr,WindowIds> stableIds=new Dictionary<IntPtr,WindowIds>();
+
+        // The WinEvent thread only queues handles. The serialized worker owns UIA
+        // references, including those retained for the next request.
+        internal static void RetireClosedWindows()
+        {
+            var retired=new HashSet<IntPtr>(Dirty.TakeClosed());
+            int pid;
+            foreach(var pair in stableIds)
+                if(GetWindowThreadProcessId(pair.Key,out pid)==0 || pid!=pair.Value.Pid) retired.Add(pair.Key);
+            foreach(var pair in scanned)
+                if(GetWindowThreadProcessId(pair.Key,out pid)==0 || pid!=pair.Value) retired.Add(pair.Key);
+            foreach(var pair in pageRoots)
+                if(GetWindowThreadProcessId(pair.Key,out pid)==0 || pid!=pair.Value.Pid) retired.Add(pair.Key);
+            // Expired mirrors would only pin provider references.
+            foreach(var h in mirrors.Keys.ToArray())
+                if(GetWindowThreadProcessId(h,out pid)==0 || pid!=mirrors[h].Pid || Dirty.Now-mirrors[h].At>MirrorMs)
+                    mirrors.Remove(h);
+            foreach(var h in retired)
+            {
+                stableIds.Remove(h);
+                mirrors.Remove(h);
+                scanned.Remove(h);
+                pageRoots.Remove(h);
+                if(lastWindowFrame!=null && lastWindowFrame.Window==h) ForgetFrame();
+                Capture.RetireWindow(h);
+            }
+            if(retired.Count==0) return;
+            foreach(var id in controls.Where(p=>retired.Contains(p.Value.Window)).Select(p=>p.Key).ToArray())
+                controls.Remove(id);
+            foreach(var name in targets.Where(p=>retired.Contains(p.Value.Window)).Select(p=>p.Key).ToArray())
+                targets.Remove(name);
+        }
+
+        static bool Flag(Map a,string key)
+        {
+            object value;
+            if(!a.TryGetValue(key,out value)) return false;
+            if(!(value is bool)) throw new ArgumentException("Expected boolean "+key);
+            return (bool)value;
+        }
+
+        static object CachedProperty(AutomationElement el,AutomationProperty property)
+        {
+            try { return el.GetCachedPropertyValue(property,true); }
+            catch(InvalidOperationException) { return null; }
+        }
+
+        static int ScanId(IntPtr h,int pid,AutomationElement el)
+        {
+            var runtime=CachedProperty(el,AutomationElement.RuntimeIdProperty) as int[];
+            if(runtime==null || runtime.Length<2 || runtime.Length>64) return ++nextControl;
+            WindowIds window;
+            if(!stableIds.TryGetValue(h,out window) || window.Pid!=pid)
+            {
+                if(stableIds.Count>=64) stableIds.Clear();
+                stableIds[h]=window=new WindowIds{Pid=pid};
+            }
+            string key=String.Join(".",runtime);
+            int id;
+            if(!window.Ids.TryGetValue(key,out id))
+            {
+                // Virtualized lists may mint a fresh runtime ID for every row.
+                if(window.Ids.Count>=4096) window.Ids.Clear();
+                window.Ids[key]=id=++nextControl;
+            }
+            return controls.ContainsKey(id) ? ++nextControl : id;
+        }
+
+        static void AddSemantics(AutomationElement el,ControlType type,Map row)
+        {
+            if(Equals(CachedProperty(el,AutomationElement.IsDialogProperty),true)) row["isDialog"]=true;
+            if(type!=ControlType.Button && type!=ControlType.Edit && type!=ControlType.ComboBox) return;
+            string id=CachedProperty(el,AutomationElement.AutomationIdProperty) as string;
+            if(!string.IsNullOrEmpty(id)) row["automationId"]=id;
+        }
+
+        internal static void ClearForDisplayReset()
+        {
+            ForgetFrame();
+            controls.Clear();
+            targets.Clear();
+            lastShell=null;
+            scanned.Clear();
+            stableIds.Clear();
+            pageRoots.Clear();
+            mirrors.Clear();
+        }
+
+        static int Center(double start,double length)
+        {
+            return checked((int)Math.Floor(start + length / 2.0));
+        }
+
+        static object Describe(int id, Observed item, AutomationElement.AutomationElementInformation cur, System.Windows.Rect b,
+                               bool cachedSelection=false)
+        {
+            var result = new Map(12) {
+                {"control",id},{"type",item.Type.ProgrammaticName.Substring("ControlType.".Length)},
+                {"name",item.Name.Substring(0,Math.Min(180,item.Name.Length))},{"x",Center(b.X,b.Width)},
+                {"bounds",Box(Rectangle.FromLTRB((int)Math.Floor(b.Left),(int)Math.Floor(b.Top),
+                          (int)Math.Ceiling(b.Right),(int)Math.Ceiling(b.Bottom)))},
+                {"y",Center(b.Y,b.Height)},{"enabled",cur.IsEnabled},{"focused",cur.HasKeyboardFocus}
+            };
+            AddSemantics(item.Element,item.Type,result);
+            if(item.Name.Length>180) result["truncated"]=true;
+            try
+            {
+                ReadSelection(item,result,cachedSelection);
+                // Missing state is normal on buttons that don't toggle. Retry
+                // only if the provider actually exposed the matching pattern.
+                object pattern;
+                if(cachedSelection && !result.ContainsKey("selected") && !result.ContainsKey("toggle") &&
+                   (item.Element.TryGetCachedPattern(SelectionItemPattern.Pattern,out pattern) ||
+                    item.Element.TryGetCachedPattern(TogglePattern.Pattern,out pattern)))
+                    ReadSelection(item,result,false);
+            }
+            catch(InvalidOperationException)
+            {
+                if(!cachedSelection) throw;
+                ReadSelection(item,result,false);
+            }
+            return result;
+        }
+
+        // Composite rows such as a Discord ListItem report their deepest child
+        // at the center: the row's own text, avatar or primary link. Accept a
+        // passive descendant, and a link only when it spans most of the row
+        // (the row's own action). A separate button, field, nested row or a
+        // small link inside a message is not the target, so a click is refused.
+        internal static bool HitsTarget(AutomationElement el, ControlType type, AutomationElement hit)
+        {
+            if (hit == null) return false;
+            if (Automation.Compare(el,hit)) return true;
+            bool row = type == ControlType.ListItem || type == ControlType.TreeItem || type == ControlType.DataItem;
+            var walker = TreeWalker.ControlViewWalker;
+            var node = hit;
+            for (int depth = 0; depth < 6 && node != null; depth++)
+            {
+                var cur = node.Current;
+                var kind = cur.ControlType;
+                if(kind==ControlType.Window || Object.Equals(node.GetCurrentPropertyValue(AutomationElement.IsDialogProperty),true))
+                    return false;
+                bool passive = kind == ControlType.Text || kind == ControlType.Image || kind == ControlType.Group;
+                if (!passive && row && kind == ControlType.Hyperlink)
+                {
+                    var area = el.Current.BoundingRectangle;
+                    var link = cur.BoundingRectangle;
+                    passive = !link.IsEmpty && !area.IsEmpty && area.Width > 0 && area.Height > 0 &&
+                        link.Width * link.Height >= 0.6 * area.Width * area.Height;
+                }
+                // Details views expose each row's columns as read-only Edit
+                // cells. Clicking one selects the row and cannot change text.
+                if (!passive && row && kind == ControlType.Edit && cur.IsEnabled)
+                {
+                    object pattern;
+                    passive = node.TryGetCurrentPattern(ValuePattern.Pattern,out pattern) &&
+                        ((ValuePattern)pattern).Current.IsReadOnly;
+                }
+                // Stop climbing, but still check whether hit is a web control's wrapper.
+                if (!passive) break;
+                node = walker.GetParent(node);
+                if (node != null && Automation.Compare(el,node))
+                    return type!=ControlType.Window && !Object.Equals(node.GetCurrentPropertyValue(AutomationElement.IsDialogProperty),true);
+            }
+            // Polymer/Shadow DOM web controls (e.g. YouTube searchbox) often resolve
+            // ElementFromPoint to their own unnamed Group wrapper or page Document.
+            try
+            {
+                var hCur = hit.Current;
+                bool passiveGroup = hCur.ControlType == ControlType.Group && string.IsNullOrEmpty(hCur.Name);
+                bool document = hCur.ControlType == ControlType.Document &&
+                    (type == ControlType.Edit || type == ControlType.ComboBox || type == ControlType.Button ||
+                     type == ControlType.Hyperlink || type == ControlType.TabItem || type == ControlType.MenuItem ||
+                     type == ControlType.RadioButton || type == ControlType.CheckBox);
+                if (passiveGroup || document)
+                {
+                    var up = el;
+                    for (int depth = 0; depth < (document ? 24 : 16); depth++)
+                    {
+                        up = walker.GetParent(up);
+                        if (up == null || up.Current.ControlType == ControlType.Window ||
+                            Object.Equals(up.GetCurrentPropertyValue(AutomationElement.IsDialogProperty), true))
+                            return false;
+                        if (Automation.Compare(up, hit)) return true;
+                    }
+                }
+            }
+            catch (ElementNotAvailableException) { }
+            return false;
+        }
+
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out System.Drawing.Point p);
+
+        // Name the covering element's role so the operator can tell a tooltip,
+        // a popup or a nested button apart. Never include values.
+        static string Covering(AutomationElement hit)
+        {
+            if (hit == null) return " (nothing)";
+            try
+            {
+                var c = hit.Current;
+                string name = c.IsPassword ? "" : (c.Name ?? "");
+                if (name.Length > 60) name = name.Substring(0,60);
+                return " (" + c.ControlType.ProgrammaticName.Substring("ControlType.".Length) +
+                    (name.Length > 0 ? " \"" + name + "\"" : "") + ")";
+            }
+            catch (ElementNotAvailableException) { return ""; }
+        }
+
+        // A tooltip or hover card left by the previous action can cover the
+        // next target for a moment. A guarded click always moves the pointer
+        // to the target and rechecks before pressing, so the first check
+        // defers to that hover recheck. The recheck stays strict: it waits up
+        // to 400 ms for the target itself to be under the pointer.
+        static AutomationElement HitWhenClear(AutomationElement el, ControlType type, int x, int y, bool beforePress = false)
+        {
+            var point = new System.Windows.Point(x,y);
+
+            System.Drawing.Point cursor;
+            bool hovering = GetCursorPos(out cursor) && cursor.X == x && cursor.Y == y;
+            if (!hovering)
+            {
+                // A pre-move probe chooses a safe quadrant. Only retry once hovering.
+                if (!beforePress) return AutomationElement.FromPoint(point);
+                throw new InvalidOperationException("Pointer moved before click. Inspect ui.");
+            }
+            var hit = AutomationElement.FromPoint(point);
+            for (int waited = 0; waited < 400 && !HitsTarget(el,type,hit); waited += 50)
+            {
+                Session.Pause(50);
+                hit = AutomationElement.FromPoint(point);
+            }
+            return hit;
+        }
+
+        static Observed GetObserved(Map a, IntPtr h)
+        {
+            AutomationElement.AutomationElementInformation cur;
+            return GetObserved(a,h,null,out cur);
+        }
+
+        // Resolve a control against its original reference on every call. A
+        // request batches this check's properties only. Never read the cached
+        // snapshot retained by discovery or replace the observed reference.
+        static Observed GetObserved(Map a, IntPtr h, CacheRequest request, out AutomationElement.AutomationElementInformation cur,
+                                    bool allowOffscreen=false)
+        {
+            int id = Opt.Num(a,"control",1,int.MaxValue);
+            Observed item;
+            if (!controls.TryGetValue(id,out item) || item.Window != h || ProcessOf(h) != item.Pid)
+                throw new Exception("Stale control or wrong window. Refresh ui.");
+            var el = item.Element;
+            try
+            {
+                if(request==null) cur=el.Current;
+                else
+                {
+                    try { cur=ScanInfo(el.GetUpdatedCache(request)); }
+                    catch(InvalidOperationException) { cur=el.Current; }
+                    catch(COMException) { cur=el.Current; }
+                }
+                if (cur.IsPassword) throw new Exception("Password read-back refused");
+                if ((!allowOffscreen && !Flag(a,"allowOffscreen") && cur.IsOffscreen) || cur.ControlType != item.Type || (cur.Name ?? "") != item.Name)
+                    throw new Exception("Control changed or left the screen. Refresh ui.");
+            }
+            catch(ElementNotAvailableException) { throw new Exception("Control changed or left the screen. Refresh ui."); }
+            catch(COMException) { throw new Exception("Control changed or left the screen. Refresh ui."); }
+            return item;
+        }
+        // A page Document is never an editor. Notepad's RichEdit may expose
+        // only TextPattern, so verify both process identity and the native child.
+        static bool RequiresNotepadProof(Observed item)
+        {
+            if(item.Type==ControlType.Document) return true;
+            if(item.Type!=ControlType.Edit) return false;
+            int handle=item.Element.Current.NativeWindowHandle;
+            return handle!=0 && WClass(new IntPtr(handle))=="RichEditD2DPT";
+        }
+
+        static bool IsNotepadEditor(Observed item)
+        {
+            if(item.Type!=ControlType.Document && item.Type!=ControlType.Edit) return false;
+            var cur=item.Element.Current;
+            var edit=new IntPtr(cur.NativeWindowHandle);
+            if(edit==IntPtr.Zero || WClass(edit)!="RichEditD2DPT" || cur.ControlType!=item.Type ||
+               cur.IsPassword || cur.IsOffscreen || !cur.IsEnabled || cur.ProcessId!=item.Pid ||
+               VisiblePid(item.Window)!=item.Pid || !IsNativeChild(edit,item.Window,item.Pid)) return false;
+            var bounds=cur.BoundingRectangle;
+            uint style=WindowStyle(edit,-16);
+            return !bounds.IsEmpty && bounds.Width>0 && bounds.Height>0 &&
+                style!=0 && (style&0x820)==0 && IsNotepadProcess(item.Pid) && TaskValueAllowed(item.Element);
+        }
+
+        internal static bool IsNotepadEditor(Map a,IntPtr host)
+        {
+            return IsNotepadEditor(GetObserved(a,host));
+        }
+
+        static bool MultilineEditor(Observed item,AutomationElement el,bool walk=false)
+        {
+            var cur=walk ? el.Cached : el.Current;
+            var edit=new IntPtr(cur.NativeWindowHandle);
+            if(edit==IntPtr.Zero)
+            {
+                if(item.Type!=ControlType.Edit || cur.BoundingRectangle.Height<48) return false;
+                return Equals(walk ? CachedProperty(el,AutomationElement.IsTextPatternAvailableProperty) :
+                    el.GetCurrentPropertyValue(AutomationElement.IsTextPatternAvailableProperty),true) &&
+                    Equals(walk ? CachedProperty(el,AutomationElement.IsValuePatternAvailableProperty) :
+                    el.GetCurrentPropertyValue(AutomationElement.IsValuePatternAvailableProperty),true);
+            }
+            if(cur.IsOffscreen || !cur.IsEnabled || cur.IsPassword || cur.ProcessId!=item.Pid ||
+               !IsNativeChild(edit,item.Window,item.Pid)) return false;
+            string cls=WClass(edit);
+            uint style=WindowStyle(edit,-16);
+            if((style&0x824)!=4) return false; // ES_MULTILINE, neither password nor read-only
+            if(cls=="RichEditD2DPT") return el==item.Element && IsNotepadEditor(item);
+            return cur.ControlType==ControlType.Edit && (cls.Equals("Edit",StringComparison.OrdinalIgnoreCase) ||
+                cls.StartsWith("WindowsForms10.EDIT.",StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Never descend into the combo dropdown or choose between multiple edits.
+        static AutomationElement ComboEditor(AutomationElement combo)
+        {
+            var edits=combo.FindAll(TreeScope.Children,
+                new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Edit));
+            if(edits.Count>1) throw new Exception("Ambiguous ComboBox editor. Refresh ui.");
+            if(edits.Count==0) return null;
+            var child=edits[0];
+            var c=child.Current;
+            if(c.IsPassword || c.IsOffscreen || !c.IsEnabled || c.ProcessId!=combo.Current.ProcessId)
+                throw new Exception("ComboBox editor is protected, unavailable or changed.");
+            return child;
+        }
+
+        static AutomationElement WritableEditor(Observed item)
+        {
+            var el=item.Element;
+            var type=item.Type;
+            if(type!=ControlType.Edit && type!=ControlType.ComboBox && type!=ControlType.Document)
+                throw new Exception("Expected an Edit or editable ComboBox. Refresh ui.");
+            var cur=el.Current;
+            if(cur.IsPassword || !cur.IsEnabled || cur.IsOffscreen || cur.ControlType!=type)
+                throw new Exception("Field is protected, unavailable or changed.");
+            bool notepad=RequiresNotepadProof(item);
+            if(notepad && !IsNotepadEditor(item))
+                throw new Exception("Cannot verify a writable document.");
+            object pattern;
+            bool hasValue=el.TryGetCurrentPattern(ValuePattern.Pattern,out pattern);
+            if(hasValue && ((ValuePattern)pattern).Current.IsReadOnly)
+                throw new Exception("The selected field is read-only.");
+            if(type==ControlType.ComboBox)
+            {
+                var child=ComboEditor(el);
+                if(child!=null)
+                {
+                    if(!child.TryGetCurrentPattern(ValuePattern.Pattern,out pattern))
+                        throw new Exception("Cannot verify a writable ValuePattern for this field.");
+                    if(((ValuePattern)pattern).Current.IsReadOnly)
+                        throw new Exception("The selected field is read-only.");
+                    return child;
+                }
+            }
+            if(!hasValue && !notepad) throw new Exception("Cannot verify a writable ValuePattern for this field.");
+            return el;
+        }
+
+        public static object ResolveControl(Map a, bool editOnly, bool beforePress = false)
+        {
+            return ResolveControl(a,Window(a),beforePress:beforePress,editOnly:editOnly);
+        }
+
+        public static object ResolveControl(Map a, IntPtr h, Map predicates=null, bool publicValues=false,
+                                            bool beforePress=false, bool editOnly=false)
+        {
+            AutomationElement.AutomationElementInformation cur;
+            var item = GetObserved(a,h,ScanCache(),out cur);
+            int id = (int)a["control"];
+            var el = item.Element;
+            var b = cur.BoundingRectangle;
+            var op = Opt.Str(a,"op");
+            if(op=="ui" && Flag(a,"allowOffscreen") && cur.IsOffscreen)
+            {
+                var offscreen=new Map {{"control",id},{"type",item.Type.ProgrammaticName.Substring("ControlType.".Length)},
+                    {"name",item.Name},{"offscreen",true},{"enabled",cur.IsEnabled}};
+                AddSemantics(el,item.Type,offscreen);
+                if(predicates!=null) ComparePredicates(predicates,h,offscreen);
+                return new {window=h.ToInt64(),controls=new[]{offscreen},partial=false};
+            }
+            if (b.IsEmpty || b.Width <= 0 || b.Height <= 0) throw new Exception("Control has no visible bounds.");
+            if (op == "ui")
+            {
+                var row=(Map)Describe(id,item,cur,b);
+                if(publicValues) AddFieldValue(item,row);
+                if(predicates!=null) ComparePredicates(predicates,h,row);
+                return new {window=h.ToInt64(),controls=new[]{row},partial=false};
+            }
+            if (!cur.IsEnabled) throw new Exception("Control is disabled.");
+            if (op == "click" || op == "move")
+            {
+                bool editing=op=="click" && (editOnly || (a.ContainsKey("editOnly") && (bool)a["editOnly"]));
+                if (editing)
+                {
+                    var editor=WritableEditor(item);
+                    if(editor!=el)
+                    {
+                        var bounds=editor.Current.BoundingRectangle;
+                        b.Intersect(bounds);
+                        if(b.IsEmpty || b.Width<=0 || b.Height<=0)
+                            throw new Exception("ComboBox editor has no visible bounds.");
+                        el=editor;
+                    }
+                }
+                if (a.ContainsKey("sourceFrame") && a.ContainsKey("taskPid") && item.Name=="")
+                {
+                    var previous=item.Element.Cached.BoundingRectangle;
+                    if(previous!=b) throw new Exception("The visual control moved.");
+                }
+                int x = Center(b.X,b.Width), y = Center(b.Y,b.Height);
+                var clickType=el==item.Element ? item.Type : ControlType.Edit;
+                if(beforePress)
+                {
+                    x=Opt.Num(a,"x");
+                    y=Opt.Num(a,"y");
+                    if(!b.Contains(x,y)) throw new Exception("Control moved before click.");
+                }
+                else if(Session.IsStopPoint(x,y) || GetAncestor(WindowFromPoint(new Point(x,y)),2)!=h ||
+                    !HitsTarget(el,clickType,HitWhenClear(el,clickType,x,y)))
+                {
+                    bool found=false;
+                    for(int q=0;q<4;q++)
+                    {
+                        x=(int)Math.Floor(b.X+b.Width*((q&1)==0 ? .25 : .75));
+                        y=(int)Math.Floor(b.Y+b.Height*((q&2)==0 ? .25 : .75));
+                        if(b.Contains(x,y) && !Session.IsStopPoint(x,y) && GetAncestor(WindowFromPoint(new Point(x,y)),2)==h &&
+                            HitsTarget(el,clickType,AutomationElement.FromPoint(new System.Windows.Point(x,y))))
+                        { found=true; break; }
+                    }
+                    if(!found) throw new Exception("Control covered. Inspect ui.");
+                }
+                var hit = beforePress ? HitWhenClear(el,clickType,x,y,true) : el;
+                if (el.Current.ControlType != clickType || (el!=item.Element && item.Element.Current.ControlType != item.Type))
+                    throw new Exception("Control changed during hit testing. Refresh ui.");
+                // Never click through an overlapping sibling, even in the same window.
+                if (!HitsTarget(el,clickType,hit))
+                    throw new Exception("Another element covers the control center" + Covering(hit) + ". Inspect ui or shot.");
+                if(beforePress)
+                {
+                    var current=GetObserved(a,h);
+                    var live=current.Element.Current;
+                    var bounds=live.BoundingRectangle;
+                    if(current!=item || !live.IsEnabled || (editing && !Automation.Compare(el,WritableEditor(current))))
+                        throw new Exception("Control changed during hit testing. Refresh ui.");
+                    if(el!=item.Element) bounds.Intersect(el.Current.BoundingRectangle);
+                    if(bounds.IsEmpty || bounds.Width<=0 || bounds.Height<=0 ||
+                       bounds!=b || !bounds.Contains(x,y) || Session.IsStopPoint(x,y))
+                        throw new Exception("Control moved before click. Inspect ui.");
+                }
+                a["x"] = x;
+                a["y"] = y;
+            }
+            else if (op != "key" && op != "text" && op != "pasteText") throw new Exception("Control IDs are for ui, click, move, key, text and pasteText.");
+            return null;
+        }
+
+        // Only a native Edit can prove its input destination directly. Virtual
+        // controls (including browser editors) retain the full UIA comparison.
+        static bool FocusedEdit(IntPtr host,int pid,IntPtr edit)
+        {
+            if(!IsNativeChild(edit,host,pid)) return false;
+            string cls=WClass(edit);
+            if(!cls.Equals("Edit",StringComparison.OrdinalIgnoreCase) &&
+               !cls.StartsWith("WindowsForms10.EDIT.",StringComparison.OrdinalIgnoreCase)) return false;
+            uint style=WindowStyle(edit,-16);
+            const uint Password=0x20,ReadOnly=0x800;
+            if(style==0 || (style&(Password|ReadOnly))!=0) return false;
+            var info=new ThreadInfo{size=ThreadInfoSize};
+            return GetGUIThreadInfo(0,ref info) && info.active==host &&
+                info.focus==edit && info.menuOwner==IntPtr.Zero && Foreground()==host;
+        }
+
+        // A click can transfer focus asynchronously. Permit a brief initial delay
+        // only. A focus change partway through text must cancel the rest at once.
+        // A native handle can be retained only for this one guarded text action,
+        // after the full focused-element comparison succeeds on the first check.
+        public static IntPtr CheckFocus(Map a, bool initial, IntPtr? editor=null)
+        {
+            var item = controls[(int)a["control"]];
+            string focusError = initial
+                ? "Requested control lacks keyboard focus before typing."
+                : "Requested control lost keyboard focus while typing.";
+            if(editor.HasValue && editor.Value!=IntPtr.Zero)
+            {
+                var edit=editor.Value;
+                var current=GetObserved(a,item.Window).Element.Current;
+                if(item.Type!=ControlType.Edit || current.NativeWindowHandle!=edit.ToInt32() ||
+                   !current.IsEnabled || current.IsOffscreen || current.IsPassword || !current.HasKeyboardFocus || !FocusedEdit(item.Window,item.Pid,edit))
+                    throw new Exception(focusError);
+                return edit;
+            }
+            var clock = Stopwatch.StartNew();
+            do
+            {
+                Session.Check();
+                GetObserved(a,item.Window);
+                var focus = AutomationElement.FocusedElement;
+                bool same=focus!=null && Automation.Compare(focus,item.Element);
+                if(!same && focus!=null && item.Type==ControlType.ComboBox && focus.Current.ControlType==ControlType.Edit)
+                {
+                    same=Automation.Compare(focus,WritableEditor(item));
+                }
+                if (same && focus.Current.IsEnabled && !focus.Current.IsOffscreen &&
+                    !focus.Current.IsPassword && focus.Current.HasKeyboardFocus && Foreground()==item.Window)
+                {
+                    if(RequiresNotepadProof(item))
+                    {
+                        if(IsNotepadEditor(item))
+                        {
+                            var info=new ThreadInfo{size=ThreadInfoSize};
+                            if(!GetGUIThreadInfo(0,ref info) || info.active!=item.Window || info.menuOwner!=IntPtr.Zero ||
+                               info.focus!=new IntPtr(focus.Current.NativeWindowHandle)) throw new Exception(focusError);
+                        }
+                        else if(Opt.Str(a,"op","")=="text")
+                            throw new Exception("Cannot verify a writable document.");
+                    }
+                    // A click can cause autofill after the controller inspected
+                    // an empty edit. Check again just before the first packet.
+                    if(initial && a.ContainsKey("hybridEmpty")) RequireEmptyEdit(focus,item.Type);
+                    if(initial && editor.HasValue && item.Type==ControlType.Edit)
+                    {
+                        int handle=focus.Current.NativeWindowHandle;
+                        if(handle!=0 && handle==item.Element.Current.NativeWindowHandle &&
+                           FocusedEdit(item.Window,item.Pid,new IntPtr(handle))) return new IntPtr(handle);
+                    }
+                    return IntPtr.Zero;
+                }
+                if (!initial || clock.ElapsedMilliseconds >= 250) throw new Exception(focusError);
+                Thread.Sleep(10);
+            } while (true);
+        }
+
+        // Chromium creates its provider lazily. Only the first scan of each
+        // client may wait for a bare Window/Pane tree. Check the unfiltered
+        // tree, so a missing exact label in a populated tree costs no delay.
+        static readonly Dictionary<IntPtr,int> scanned = new Dictionary<IntPtr,int>();
+        static int WarmupDelay(int elapsed,int delay,int cap=600)
+        {
+            return Math.Max(0,Math.Min(cap-elapsed,delay));
+        }
+
+        // The last complete public scan of each window. A repeat read may reuse
+        // it only while every fact below still holds. Private lookups, task scans
+        // and single controls always walk or read live. Input never trusts these
+        // rows, because GetObserved revalidates the retained element each time.
+        const int MirrorMs=2500;
+        static readonly string[] MirrorOptions={"op","window","scope","includeText","limit","title","exact","fresh","quietMs","ms"};
+        static readonly Dictionary<IntPtr,UiMirror> mirrors=new Dictionary<IntPtr,UiMirror>();
+        // WalkUI met a password field, so a later reveal or mask could expose it.
+        static bool passwordMet;
+        sealed class UiMirror
+        {
+            internal int Pid;
+            internal long At; // tick before the walk began
+            internal string View;
+            internal MirrorProof Proof;
+            internal Map Result;
+            internal Dictionary<int,Observed> Controls;
+        }
+
+        // Native facts beside the window's own events. Reading them sends no
+        // message to the target, so an unresponsive app cannot delay them.
+        sealed class MirrorProof
+        {
+            long seq,attention,dispatches;
+            int display,children;
+            bool active,enabled,minimized;
+            IntPtr focus;
+            Rect bounds,client;
+            Point origin;
+            string title;
+
+            // Null means that silence proves nothing about this window now.
+            internal static MirrorProof Read(IntPtr h,int pid)
+            {
+                var p=new MirrorProof {display=Session.DisplayRevision,dispatches=Session.Dispatches};
+                if(p.display<0 || PatternRunning || VisiblePid(h)!=pid || !GetWindowRect(h,out p.bounds) ||
+                   !GetClientRect(h,out p.client) || !ClientToScreen(h,ref p.origin)) return null;
+                int owner;
+                uint thread=GetWindowThreadProcessId(h,out owner);
+                var info=new ThreadInfo{size=ThreadInfoSize};
+                // An open menu, list or drag changes in a window of its own.
+                if(thread==0 || owner!=pid || !GetGUIThreadInfo(thread,ref info) || info.capture!=IntPtr.Zero ||
+                   info.menuOwner!=IntPtr.Zero || (info.flags&(4|16))!=0 || OwnsVisibleWindow(h)) return null;
+                p.focus=info.focus;
+                p.active=Foreground()==h;
+                p.enabled=IsWindowEnabled(h);
+                p.minimized=IsIconic(h);
+                p.title=ReadTitle(h);
+                p.children=ChildSignature(h);
+                return Dirty.Reports(h,out p.seq,out p.attention) ? p : null;
+            }
+
+            internal bool Matches(MirrorProof p)
+            {
+                return seq==p.seq && attention==p.attention && dispatches==p.dispatches && display==p.display &&
+                    children==p.children && active==p.active && enabled==p.enabled && minimized==p.minimized &&
+                    focus==p.focus && title==p.title && bounds.Equals(p.bounds) && client.Equals(p.client) &&
+                    origin==p.origin;
+            }
+        }
+
+        // UIA places owned dialogs and popups below their owner, but their
+        // events carry their own root window.
+        static bool OwnsVisibleWindow(IntPtr h)
+        {
+            bool found=false;
+            EnumWindows(delegate(IntPtr w,IntPtr unused) {
+                if(w==h || !IsWindowVisible(w)) return true;
+                var owner=GetWindow(w,4);
+                for(int depth=0;depth<16 && owner!=IntPtr.Zero && owner!=h;depth++) owner=GetWindow(owner,4);
+                found=owner==h;
+                return !found;
+            },IntPtr.Zero);
+            return found;
+        }
+
+        // A destroyed child can no longer name its root when its event arrives.
+        static int ChildSignature(IntPtr h)
+        {
+            int hash=17;
+            EnumChildWindows(h,delegate(IntPtr child,IntPtr unused) {
+                hash=unchecked(hash*31+child.GetHashCode()*2+(IsWindowVisible(child) ? 1 : 0));
+                return true;
+            },IntPtr.Zero);
+            return hash;
+        }
+
+        // Null means that this request carries an option which needs a live walk.
+        static string MirrorView(Map a,bool page,bool includeText)
+        {
+            foreach(string key in a.Keys) if(Array.IndexOf(MirrorOptions,key)<0) return null;
+            return page+"|"+includeText+"|"+Flag(a,"exact")+"|"+Opt.Num(a,"limit",1,500,60)+"|"+Opt.Str(a,"title","");
+        }
+
+        // Rows hold only immutable values, so one level of copying isolates them.
+        static Map CloneView(Map source)
+        {
+            var rows=(List<object>)source["controls"];
+            var copies=new List<object>(rows.Count);
+            foreach(Map row in rows) copies.Add(new Map(row));
+            var copy=new Map(source);
+            copy["controls"]=copies;
+            return copy;
+        }
+
+        internal static void ForgetMirrors() { mirrors.Clear(); }
+
+        static Map MirroredUI(IntPtr h,int pid,string view)
+        {
+            Session.Check();
+            UiMirror mirror;
+            if(!mirrors.TryGetValue(h,out mirror) || mirror.View!=view) return null;
+            MirrorProof now=null;
+            if(mirror.Pid==pid && Dirty.Now-mirror.At<=MirrorMs && Session.LastDispatchTick<=mirror.At)
+                now=MirrorProof.Read(h,pid);
+            if(now==null || !now.Matches(mirror.Proof))
+            {
+                mirrors.Remove(h);
+                return null;
+            }
+            // Leave the control table as the walk did, with the same IDs.
+            controls.Clear();
+            foreach(var pair in mirror.Controls) controls.Add(pair.Key,pair.Value);
+            var result=CloneView(mirror.Result);
+            result["mirrorHit"]=true;
+            return result;
+        }
+
+        // Call right after the walk that filled the control table. The proof
+        // read before that walk must still hold, or the rows may mix two states.
+        static void RetainMirror(IntPtr h,int pid,string view,MirrorProof before,long at,Map result)
+        {
+            mirrors.Remove(h);
+            if(view==null || before==null || passwordMet || (bool)result["timedOut"] || result.ContainsKey("changed") ||
+               Session.LastDispatchTick>at) return;
+            // An empty or bare tree is often still loading. Never repeat it.
+            bool populated=false;
+            foreach(Map row in (List<object>)result["controls"])
+            {
+                string type=(string)row["type"];
+                if(type!="Window" && type!="Pane" && type!="Document") { populated=true; break; }
+            }
+            if(!populated) return;
+            var after=MirrorProof.Read(h,pid);
+            if(after==null || !after.Matches(before)) return;
+            if(mirrors.Count>=8) mirrors.Clear();
+            mirrors[h]=new UiMirror {Pid=pid,At=at,View=view,Proof=before,Result=CloneView(result),
+                                     Controls=new Dictionary<int,Observed>(controls)};
+        }
+
+        public static object UI(Map a,List<object> related=null,HashSet<string> exactNames=null,WindowIdentity? verified=null,
+                                bool publicValues=false)
+        {
+            var target=verified ?? new WindowIdentity(a);
+            IntPtr h = target.Handle;
+            bool page=PageScope(a),includeText=publicValues && IncludeText(a),fresh=Opt.Flag(a,"fresh",false);
+            if (a.ContainsKey("control")) return ResolveControl(a,h,publicValues:publicValues);
+            int pid=target.Pid,previous;
+            string view=publicValues && related==null && exactNames==null && Opt.Str(a,"op")=="ui" ?
+                MirrorView(a,page,includeText) : null;
+            if(fresh) mirrors.Remove(h);
+            else if(view!=null)
+            {
+                var mirrored=MirroredUI(h,pid,view);
+                if(mirrored!=null) return mirrored;
+            }
+            bool first=Session.Accessibility.Active && Opt.Str(a,"op")!="until" &&
+                (!scanned.TryGetValue(h,out previous) || previous!=pid);
+            if(first)
+            {
+                if(scanned.Count>=256) scanned.Clear();
+                scanned[h]=pid;
+            }
+            bool warming=first && WClass(h)=="Chrome_WidgetWin_1";
+            int warmupCap=page ? 1500 : 600;
+            var sw=Stopwatch.StartNew();
+            for(int delay=40;;delay=Math.Min(160,delay*2))
+            {
+                controls.Clear();
+                bool bare=warming;
+                long at=Dirty.Now;
+                var proof=view==null ? null : MirrorProof.Read(h,pid);
+                var result=ScanUI(a,h,pid,sw,related,exactNames,ref bare,page,publicValues,includeText);
+                if(view!=null && !bare) RetainMirror(h,pid,view,proof,at,result);
+                if(!bare || ((bool)result["partial"] && !result.ContainsKey("changed"))) return result;
+                int wait=WarmupDelay((int)sw.ElapsedMilliseconds,delay,warmupCap);
+                if(wait==0) return result;
+                Session.Pause(wait);
+                if(ProcessOf(h)!=pid) throw new Exception("Window changed during accessibility startup.");
+                if(related!=null) related.Clear();
+            }
+        }
+
+        // Read-only lookup for the one-shot snapshot. Prefer the foreground, then
+        // the top restored window in Z order. Owned popups and tool windows only
+        // match while they hold the foreground.
+        static IntPtr SnapshotWindow(int pid,string title,out int matches)
+        {
+            var foreground=Foreground();
+            matches=1;
+            if(pid==0 && title==null) return foreground;
+            var best=IntPtr.Zero;
+            int rank=0,count=0;
+            var name=new StringBuilder(1024);
+            EnumWindows(delegate(IntPtr h,IntPtr unused) {
+                int owner=VisiblePid(h);
+                if(owner==0 || (pid!=0 && owner!=pid)) return true;
+                if(h!=foreground && (GetWindow(h,4)!=IntPtr.Zero || (WindowStyle(h,-20)&0x80)!=0)) return true;
+                if(GetWindowText(h,name,name.Capacity)==0 ||
+                   (title!=null && name.ToString().IndexOf(title,StringComparison.OrdinalIgnoreCase)<0)) return true;
+                count++;
+                int score=h==foreground ? 3 : IsIconic(h) ? 1 : 2;
+                if(score>rank) { best=h; rank=score; }
+                return true;
+            },IntPtr.Zero);
+            matches=count;
+            return best;
+        }
+
+        internal static Map Snapshot(int pid,string title,bool page,bool includeText)
+        {
+            int matches;
+            var h=SnapshotWindow(pid,title,out matches);
+            if(h==IntPtr.Zero) throw new Exception("No visible window matches the snapshot request.");
+            var a=new Map {{"op","ui"},{"window",h.ToInt32()},{"limit",200},
+                {"scope",page ? "page" : "window"},{"includeText",includeText}};
+            var target=new WindowIdentity(a);
+            var scan=(Map)UI(a,verified:target,publicValues:true);
+            var rows=new List<object>();
+            var text=new List<string>();
+            bool document=false;
+            foreach(Map row in (List<object>)scan["controls"])
+            {
+                string type=(string)row["type"];
+                document|=type=="Document";
+                // IDs die with this process. A live session would resolve the
+                // same number to a different control, so never publish them.
+                row.Remove("control");
+                if(type=="Text") text.Add((string)row["name"]);
+                else rows.Add(row);
+            }
+            if(ProcessOf(h)!=target.Pid) throw new Exception("Window changed during the snapshot.");
+            // Report the scope that was walked. A cold browser exposes no page
+            // document yet, and the walk then covers the window instead.
+            var result=new Map {{"ok",true},{"window",h.ToInt64()},{"pid",target.Pid},{"title",ReadTitle(h) ?? ""},
+                {"scope",page && document ? "page" : "window"},{"partial",scan["partial"]},{"controls",rows},{"text",text}};
+            if(matches>1) result["matches"]=matches;
+            if(IsIconic(h)) result["minimized"]=true;
+            return result;
+        }
+
+        const int ScanNodes = 4000;
+        const int ScanMilliseconds = 2000;
+        static readonly AutomationProperty[] ScanProperties={
+            AutomationElement.NameProperty,AutomationElement.ControlTypeProperty,
+            AutomationElement.BoundingRectangleProperty,AutomationElement.IsOffscreenProperty,
+            AutomationElement.IsPasswordProperty,AutomationElement.IsEnabledProperty,
+            AutomationElement.HasKeyboardFocusProperty
+        };
+
+        static CacheRequest ScanCache(bool walk=false)
+        {
+            var cache=new CacheRequest {TreeScope=TreeScope.Element,AutomationElementMode=AutomationElementMode.Full,
+                                        TreeFilter=Automation.ControlViewCondition};
+            foreach(var p in ScanProperties) cache.Add(p);
+            if(walk)
+            {
+                cache.Add(AutomationElement.NativeWindowHandleProperty);
+                cache.Add(AutomationElement.AutomationIdProperty);
+                cache.Add(AutomationElement.IsDialogProperty);
+                cache.Add(AutomationElement.RuntimeIdProperty);
+                cache.Add(AutomationElement.IsTextPatternAvailableProperty);
+                cache.Add(AutomationElement.IsValuePatternAvailableProperty);
+                cache.Add(AutomationElement.ProcessIdProperty);
+                cache.Add(SelectionItemPattern.Pattern);
+                cache.Add(SelectionItemPattern.IsSelectedProperty);
+                cache.Add(TogglePattern.Pattern);
+                cache.Add(TogglePattern.ToggleStateProperty);
+            }
+            return cache;
+        }
+
+        // UIA's typed Cached accessors silently substitute defaults for omitted
+        // properties. Retry those snapshots live before trusting their flags.
+        static AutomationElement.AutomationElementInformation ScanInfo(AutomationElement el,AutomationProperty[] properties=null)
+        {
+            try
+            {
+                foreach(var property in properties ?? ScanProperties)
+                    if(el.GetCachedPropertyValue(property,true)==AutomationElement.NotSupported) return el.Current;
+                return el.Cached;
+            }
+            catch(InvalidOperationException) { return el.Current; }
+        }
+
+        static bool ScanPassword(AutomationElement el)
+        {
+            try
+            {
+                object value=el.GetCachedPropertyValue(AutomationElement.IsPasswordProperty,true);
+                if(value is bool) return (bool)value;
+            }
+            catch(InvalidOperationException) { }
+            return el.Current.IsPassword;
+        }
+
+        // Never request ValueProperty in the traversal cache. Check password status first.
+        static Map ScanUI(Map a,IntPtr h,int pid,Stopwatch sw,List<object> related,
+                          HashSet<string> exactNames,ref bool bare,bool page,bool publicValues,bool includeText)
+        {
+            // Only complete, unfiltered scans can teach us about a native
+            // wrapper chain. Only owner-guarded task reads use the hint.
+            var prior=lastShell;
+            lastShell=null;
+            bool broad=!page && !includeText && related==null && exactNames==null && Opt.Str(a,"op")=="ui" &&
+                !a.ContainsKey("title") && !a.ContainsKey("exact");
+            var path=broad ? new List<AutomationElement>(4) : null;
+            NativeShell read=null;
+            if(broad && prior!=null && a.ContainsKey("taskPid") && a.ContainsKey("taskValues"))
+                read=prior.Start(h,pid);
+            Map result;
+            try
+            {
+                result=WalkUI(a,h,pid,delegate { return sw.ElapsedMilliseconds>=ScanMilliseconds; },
+                              related,exactNames,ref bare,path,read,page,publicValues,includeText);
+            }
+            finally { if(read!=null) read.Join(); }
+            if(read!=null && (!read.Valid || sw.ElapsedMilliseconds>=ScanMilliseconds ||
+               Foreground()!=h || ProcessOf(h)!=pid))
+            {
+                controls.Clear();
+                return new Map {{"window",h.ToInt64()},{"controls",new List<object>()},{"partial",true},{"changed",true},{"timedOut",true},{"visibleCut",false},{"offscreenCut",false}};
+            }
+            if(broad && !(bool)result["partial"])
+                lastShell=read ?? NativeShell.Remember(h,pid,path);
+            return result;
+        }
+
+        // Stream the selected subtree in document order for text reads.
+        // Default scans stream siblings breadth-first to fill wide lists
+        // before probing each row for children.
+        static IEnumerable<AutomationElement> ScanElements(IntPtr h,int pid,CacheRequest cache,Func<bool> expired,
+                                                           List<AutomationElement> path,NativeShell shell,bool page,bool includeText)
+        {
+            AutomationElement root=page && shell==null ? CachedPage(h,pid,cache) : null;
+            if(shell!=null)
+            {
+                path=null;
+                for(int i=0;i<shell.Nodes.Length-1;i++) yield return shell.Nodes[i];
+                root=shell.Nodes[shell.Nodes.Length-1];
+            }
+            else if(root==null) using(cache.Activate())
+            {
+                root=AutomationElement.FromHandle(h);
+                if(page)
+                {
+                    var info=ScanInfo(root);
+                    if(!info.IsPassword && info.ControlType!=ControlType.Document) root=PageDocument(root,h,pid) ?? root;
+                }
+            }
+            yield return root;
+            if(ScanPassword(root)) yield break;
+            var tree=TreeWalker.ControlViewWalker;
+            if(includeText)
+            {
+                // Visit each card's descendants before its next sibling. Keep
+                // only the current branch and never step outside the scan root.
+                var ancestors=new Stack<AutomationElement>();
+                if(expired()) yield break;
+                Session.Check();
+                var node=tree.GetFirstChild(root,cache);
+                while(node!=null)
+                {
+                    yield return node;
+                    if(expired()) yield break;
+                    Session.Check();
+                    var child=ScanPassword(node) ? null : tree.GetFirstChild(node,cache);
+                    if(child!=null)
+                    {
+                        ancestors.Push(node);
+                        node=child;
+                        continue;
+                    }
+                    node=tree.GetNextSibling(node,cache);
+                    while(node==null && ancestors.Count!=0 && !expired())
+                    {
+                        Session.Check();
+                        node=tree.GetNextSibling(ancestors.Pop(),cache);
+                    }
+                }
+                yield break;
+            }
+            var parents=new Queue<AutomationElement>();
+            parents.Enqueue(root);
+            while(parents.Count!=0 && !expired())
+            {
+                Session.Check();
+                var parent=parents.Dequeue();
+                if(path!=null)
+                {
+                    var kind=ScanInfo(parent).ControlType;
+                    if(path.Count<4 && (kind==ControlType.Window || kind==ControlType.Pane)) path.Add(parent);
+                    else path=null;
+                }
+                bool first=true;
+                for(var child=tree.GetFirstChild(parent,cache);child!=null;child=tree.GetNextSibling(child,cache))
+                {
+                    if(!first) path=null;
+                    first=false;
+                    yield return child;
+                    if(expired()) yield break;
+                    if(!ScanPassword(child)) parents.Enqueue(child);
+                    Session.Check();
+                }
+            }
+        }
+
+        static readonly HashSet<ControlType> ScrollTargets=new HashSet<ControlType> {
+            ControlType.Button,ControlType.Edit,ControlType.ComboBox,ControlType.CheckBox,
+            ControlType.RadioButton,ControlType.Hyperlink,ControlType.TabItem,ControlType.MenuItem,
+            ControlType.ListItem,ControlType.DataItem,ControlType.Slider,ControlType.Spinner,ControlType.TreeItem
+        };
+
+        static Map WalkUI(Map a,IntPtr h,int pid,Func<bool> expired,List<object> related,
+                          HashSet<string> exactNames,ref bool bare,List<AutomationElement> path,NativeShell shell,
+                          bool page,bool publicValues,bool includeText)
+        {
+            bool exact = Opt.Str(a,"op")=="until" || (a.ContainsKey("exact") && (bool)a["exact"]);
+            int limit = Opt.Num(a,"limit",1,Opt.Str(a,"op")=="until" ? 200 : 500,60);
+            string match = Opt.Str(a,"title","");
+            bool values = a.ContainsKey("taskValues") && a["taskValues"] is bool && (bool)a["taskValues"];
+            // Fetch the properties every row needs with each navigation call.
+            // Electron apps with the screen reader flag expose 1,000+ nodes, and
+            // a cached walk reads them about three times faster than Current.
+            var cache = ScanCache(true);
+            // Stable IDs use cached runtime IDs. Only hybrid scans expose them.
+            bool identities = values && a.ContainsKey("hybridIds");
+
+            // Only public observations can offer scroll targets. Private lookups
+            // and "until" require visible controls with actionable coordinates.
+            bool collectOffscreen=publicValues && !values && related==null && exactNames==null && Opt.Str(a,"op")!="until";
+            includeText=includeText && collectOffscreen;
+            int scrollLimit=!collectOffscreen ? 0 : includeText ? 220 : 120;
+            var deferred=collectOffscreen && !includeText ? new List<object>() : null;
+            var results = new List<object>(limit);
+            int seen=0,visibleCount=0,offscreenCount=0;
+            bool visibleCut=false,offscreenCut=false,changed=false;
+            passwordMet=false;
+            try
+            {
+                foreach(var el in ScanElements(h,pid,cache,expired,path,shell,page,includeText))
+                {
+                    Session.Check();
+                    // Probe one more node so an exact fit is still complete.
+                    if(expired()) break;
+                    if(seen++>=ScanNodes) { visibleCut=true; offscreenCut=collectOffscreen; break; }
+                    if(visibleCount==limit && offscreenCount==scrollLimit)
+                    {
+                        visibleCut=true;
+                        offscreenCut=collectOffscreen;
+                        break;
+                    }
+                    var cur = ScanInfo(el);
+                    if (cur.IsPassword) { passwordMet=true; continue; }
+                    if(bare)
+                    {
+                        var kind=cur.ControlType;
+                        bare=page ? kind!=ControlType.Document : (kind==ControlType.Window || kind==ControlType.Pane);
+                    }
+                    var name = cur.Name ?? "";
+                    // Only private objective scans request these read-only
+                    // labels. They never enter the actionable controls map.
+                    if(related!=null && related.Count<4 && name.Length>match.Length &&
+                        name.Length<=96 && name.IndexOf(match,StringComparison.OrdinalIgnoreCase)>=0)
+                        RelatedLabel(related,cur,name,match);
+                    if (exactNames!=null ? exactNames.Contains(name) : exact ? name.Equals(match,StringComparison.OrdinalIgnoreCase) :
+                         name.IndexOf(match,StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        var type = cur.ControlType;
+                        if(cur.IsOffscreen)
+                        {
+                            bool text=includeText && type==ControlType.Text;
+                            if(!collectOffscreen || (text ? name.Length>240 : !ScrollTargets.Contains(type)) ||
+                               string.IsNullOrWhiteSpace(name)) continue;
+                            bool enabled=cur.IsEnabled;
+                            if(!text && !enabled) continue;
+                            if(offscreenCount==scrollLimit) { offscreenCut=true; continue; }
+                            int scrollId=ScanId(h,pid,el);
+                            var scrollRow=new Map {
+                                {"control",scrollId},{"type",type.ProgrammaticName.Substring("ControlType.".Length)},
+                                {"name",text ? name.Trim() : name.Substring(0,Math.Min(180,name.Length))},
+                                {"enabled",enabled},{"offscreen",true}
+                            };
+                            AddSemantics(el,type,scrollRow);
+                            if(!enabled) scrollRow["disabled"]=true;
+                            if(!text && name.Length>180) scrollRow["truncated"]=true;
+                            controls.Add(scrollId,new Observed {Element=el,Name=name,Type=type,Window=h,Pid=pid});
+                            (deferred ?? results).Add(scrollRow);
+                            offscreenCount++;
+                            continue;
+                        }
+                        if(visibleCount==limit) { visibleCut=true; continue; }
+                        var b = cur.BoundingRectangle;
+                        if (!b.IsEmpty && b.Width > 0 && b.Height > 0 &&
+                            b.Left>=int.MinValue && b.Top>=int.MinValue && b.Right<=int.MaxValue && b.Bottom<=int.MaxValue &&
+                            (name.Length > 0 || type == ControlType.Edit || type == ControlType.Document ||
+                             (publicValues && (type==ControlType.ComboBox || type==ControlType.Button)) ||
+                             (values && a.ContainsKey("lookup") && (type==ControlType.Button || type==ControlType.Hyperlink))))
+                        {
+                            var item = new Observed {Element=el,Name=name,Type=type,Window=h,Pid=pid};
+                            int id = ScanId(h,pid,el);
+                            var row = (Map)Describe(id,item,cur,b,true);
+                            if (values)
+                            {
+                                if(shell!=null && (type==ControlType.Edit || type==ControlType.ComboBox))
+                                {
+                                    shell.Join();
+                                    if(!shell.Valid) throw new ElementNotAvailableException();
+                                }
+                                ReadValue(el,type,row);
+                            }
+                            if(publicValues) AddFieldValue(item,row,true);
+                            if(identities && type==ControlType.Edit)
+                            {
+                                var runtime=el.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty,true) as int[];
+                                if(runtime!=null && runtime.Length>=2 && runtime.Length<=32)
+                                    row["runtime"]=String.Join(".",runtime);
+                            }
+                            results.Add(row);
+                            visibleCount++;
+                            controls.Add(id,item);
+                        }
+                    }
+                }
+            }
+            // A disappearing subtree can hide a second match. Never treat
+            // provider failure as a unique result or swallow cancellation.
+            catch(OperationCanceledException) { throw; }
+            catch(Exception)
+            {
+                changed=true;
+                if(page) pageRoots.Remove(h);
+            }
+            if(deferred!=null) results.AddRange(deferred);
+            bool timedOut=changed || expired();
+            var result=new Map {{"window",h.ToInt64()},{"controls",results},{"partial",timedOut || visibleCut || offscreenCut},
+                {"timedOut",timedOut},{"visibleCut",visibleCut},{"offscreenCut",offscreenCut}};
+            if(changed) result["changed"]=true;
+            return result;
+        }
+    }
+}

@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>phota: a photo app for the mac, run by a frog</title>
+<meta name="description" content="Phota finds every photo on your Mac and knows what's in it. Ask the frog for cats, the sea, or that one cake. Free and open source.">
+<meta name="theme-color" content="#000000">
+<meta property="og:title" content="phota: a photo app, run by a frog">
+<meta property="og:description" content="It finds every photo on your Mac and knows what's in it. Just ask the frog.">
+<meta property="og:image" content="https://nesbesss.github.io/phota/social.png">
+<meta property="og:url" content="https://nesbesss.github.io/phota/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.png">
+<link rel="preload" href="pixel.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="page.js"></script>
+</head>
+<body>
+
+<header>
+  <a class="name" href="#top">phota</a>
+  <a class="link" href="https://github.com/Nesbesss/phota">github</a>
+</header>
+
+<main id="top">
+
+  <section id="hero" aria-label="phota">
+    <canvas id="wall" aria-hidden="true"></canvas>
+    <div class="middle">
+      <h1>a photo app, <span>run by a frog</span></h1>
+      <p>phota finds every photo on your mac and knows what's in it. you just ask.</p>
+      <div class="row">
+        <a class="button main cut" href="https://github.com/Nesbesss/phota/releases/latest/download/Phota.zip">download for mac</a>
+        <a class="link" href="#home">what you need</a>
+      </div>
+      <div class="seat" id="seat"></div>
+      <form id="ask" class="cut" autocomplete="off">
+        <label for="question" class="hidden">ask the frog for a photo</label>
+        <input id="question" type="text" enterkeyhint="search" maxlength="40" placeholder="ask me anything" spellcheck="false">
+        <output id="count" for="question"></output>
+      </form>
+    </div>
+    <figure id="found" hidden><canvas width="24" height="24" aria-hidden="true"></canvas><figcaption></figcaption></figure>
+  </section>
+
+  <section id="desk" aria-labelledby="desk-title">
+    <div class="words">
+      <h2 id="desk-title">ask for a card, and keep it</h2>
+      <p>the weather, your trains, a shopping list: the frog makes a card for it. these work. <span class="mouse">drag them around, tick things off, </span>play the record.</p>
+      <div class="row chips">
+        <button class="button cut" data-make="coin">flip a coin</button>
+        <button class="button cut" data-make="tea">a tea timer</button>
+        <button class="button cut" data-make="moon">the moon tonight</button>
+        <button class="button quiet cut" id="tidy" hidden>put them back</button>
+      </div>
+    </div>
+    <div id="cards"></div>
+  </section>
+
+  <section id="apps" aria-labelledby="apps-title">
+    <div class="words">
+      <h2 id="apps-title">it comes along to every app</h2>
+      <p>press the right command key and ask. it reads along, writes for you, and asks first before it sends, buys, deletes or changes anything.</p>
+      <button id="key" class="cut" aria-label="press the right command key"><span>right ⌘</span></button>
+    </div>
+    <div id="screen" class="cut">
+      <canvas id="paper" aria-hidden="true"></canvas>
+      <div class="bar"><b>mail</b><span>file</span><span>edit</span></div>
+      <div class="window cut" id="mail">
+        <div class="title"><i></i><i></i><i></i></div>
+        <h3>keys for the apartment</h3>
+        <p class="soft">from marta, today 10:12</p>
+        <p>hi! it's ready from 15:00 on friday. what time will you be here? and do you need a parking spot?</p>
+        <p class="reply" id="reply"></p>
+      </div>
+      <div class="bubble" id="bubble" aria-live="polite"></div>
+      <div class="seat" id="screen-seat"></div>
+    </div>
+  </section>
+
+  <section id="jobs" aria-labelledby="jobs-title">
+    <div class="stage"><div class="seat" id="jobs-seat"></div></div>
+    <div class="words">
+      <h2 id="jobs-title">a hat for every job</h2>
+      <ul id="hats">
+        <li><button data-job="searching">it finds things</button><p>photos, files, that one pdf from last year.</p></li>
+        <li><button data-job="surfing">it looks things up</button><p>on the web, also while you're away.</p></li>
+        <li><button data-job="writing">it keeps a notebook</button><p>about how you work. you can read it, and erase it.</p></li>
+        <li><button data-job="conjuring">it learns tricks</button><p>show it once. after that, it does it for you.</p></li>
+        <li><button data-job="music">it plays your music</button><p>from spotify or apple music. it can't help dancing.</p></li>
+        <li><button data-job="sleeping">it sleeps</button><p>somebody has to.</p></li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="home" aria-labelledby="home-title">
+    <canvas id="pond" aria-hidden="true"></canvas>
+    <div class="words">
+      <h2 id="home-title">take the frog home</h2>
+      <p>free and open source.</p>
+      <div class="row">
+        <a class="button main cut" href="https://github.com/Nesbesss/phota/releases/latest/download/Phota.zip">download for mac</a>
+        <a class="link" href="https://github.com/Nesbesss/phota">or build it yourself</a>
+      </div>
+      <dl>
+        <div><dt>your mac</dt><dd>apple silicon, with macos 15 or newer. there's no windows version.</dd></div>
+        <div><dt>your photos</dt><dd>are looked at on your mac, and stay there. no account, no upload.</dd></div>
+        <div><dt>asking for more</dt><dd>cards, mails and tricks need claude code, with your own login. what you ask goes to claude. photos and music work without it.</dd></div>
+        <div><dt>the first time</dt><dd>your mac doesn't know this frog yet, and stops it. go to system settings, privacy &amp; security, and choose open anyway.</dd></div>
+      </dl>
+    </div>
+    <div class="seat" id="pond-seat"></div>
+    <footer><a href="https://github.com/Nesbesss/phota">source code</a><a href="https://github.com/Nesbesss/phota/blob/main/LICENSE">mit licence</a><a href="https://github.com/Nesbesss">made by nesbesss</a></footer>
+  </section>
+
+</main>
+
+<canvas id="frog" width="48" height="44" aria-hidden="true"></canvas>
+<button id="hello" aria-label="click the frog"></button>
+<canvas id="front" aria-hidden="true"></canvas>
+<noscript><style>#frog,#ask{display:none}</style></noscript>
+</body>
+</html>

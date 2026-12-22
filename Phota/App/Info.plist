@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>Phota</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.photography</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>The frog plays, pauses and skips songs in your music app when you ask it to. You don't have to log in anywhere.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>The frog finds your photos and files here. Photos stay on your Mac. Froggy agent only reads your files after you said yes.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>The frog finds your photos and files here. Photos stay on your Mac. Froggy agent only reads your files after you said yes.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>The frog finds your photos and files here. Photos stay on your Mac. Froggy agent only reads your files after you said yes.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>The frog listens while you hold its key, and only then. What you say is turned into words on this Mac.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>The frog looks through your Photos library and shows what it finds. Your photos stay on your Mac.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>The frog turns what you say into words, on this Mac.</string>
+</dict>
+</plist>

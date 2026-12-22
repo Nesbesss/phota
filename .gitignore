@@ -1,0 +1,8 @@
+.DS_Store
+.claude/
+xcuserdata/
+/Phota.app
+/Design/
+# The models are too big for git. get-brain.sh fetches them.
+/Phota/Brain/Words.bin
+/Phota/Brain/*.mlpackage/

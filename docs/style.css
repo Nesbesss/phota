@@ -1,0 +1,168 @@
+/* One pixel of the lettering is 1/11 of its size. So every size here is a multiple of 11, or the letters get blurry. */
+@font-face { font-family: Pixel; src: url(pixel.woff2) format('woff2'); font-display: block }
+
+:root {
+  --paper: #FFF7E0; --shade: #E9DDBB; --ink: #0D1210; --faded: #7A7058; --dim: #A79F8A;
+  --green: #58C93B; --deep: #2C8F3F; --red: #FF4B3E; --lemon: #FFE38A;
+  --side: clamp(20px, 4vw, 56px);
+}
+* { box-sizing: border-box; margin: 0; padding: 0 }
+html { background: #000; color: var(--paper); font: 400 22px/28px Pixel, monospace; font-synthesis: none; -webkit-font-smoothing: none; scroll-behavior: smooth }
+body { position: relative; overflow-x: clip }
+canvas { image-rendering: pixelated; display: block }
+a { color: inherit }
+button, input { font: inherit; color: inherit; border: 0; background: none; border-radius: 0 }
+button { cursor: pointer }
+ul { list-style: none }
+h1, h2, h3 { font-weight: 400; text-wrap: balance }
+h1 { font-size: 88px; line-height: 88px }
+h1 span { display: block }
+h2 { font-size: 55px; line-height: 60px }
+p { text-wrap: pretty }
+[hidden] { display: none !important }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+
+/* Corners cut like stairs, in steps of --s. */
+.cut, .card, .card::before, .bubble > div {
+  --s: 2px; --t: calc(2 * var(--s));
+  clip-path: polygon(0 var(--t), var(--s) var(--t), var(--s) var(--s), var(--t) var(--s), var(--t) 0,
+    calc(100% - var(--t)) 0, calc(100% - var(--t)) var(--s), calc(100% - var(--s)) var(--s), calc(100% - var(--s)) var(--t), 100% var(--t),
+    100% calc(100% - var(--t)), calc(100% - var(--s)) calc(100% - var(--t)), calc(100% - var(--s)) calc(100% - var(--s)), calc(100% - var(--t)) calc(100% - var(--s)), calc(100% - var(--t)) 100%,
+    var(--t) 100%, var(--t) calc(100% - var(--s)), var(--s) calc(100% - var(--s)), var(--s) calc(100% - var(--t)), 0 calc(100% - var(--t)));
+}
+
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px }
+.button { display: inline-block; padding: 8px 16px 10px; background: var(--shade); color: var(--ink); text-decoration: none; white-space: nowrap }
+.button.main { background: var(--green); padding: 12px 24px 14px }
+.button.quiet { background: #24262D; color: var(--paper) }
+.button:active { translate: 0 2px }
+.link { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 6px; text-decoration-color: #4C5258; white-space: nowrap; padding: 8px 0 }
+.name { text-decoration: none; padding: 8px 0 }
+@media (hover: hover) {
+  .button:hover { background: var(--paper) } .button.main:hover { background: #7BE05E } .button.quiet:hover { background: #4C5258 }
+  .link:hover, footer a:hover { text-decoration-color: var(--green) }
+}
+:focus-visible { outline: 2px solid var(--lemon); outline-offset: 4px }
+.button:focus-visible { outline: 0; box-shadow: inset 0 0 0 4px var(--ink) }
+
+header { position: absolute; z-index: 5; inset: 0 0 auto; display: flex; justify-content: space-between; padding: 12px var(--side); pointer-events: none }
+header a { pointer-events: auto; background: #000; box-shadow: 0 0 0 8px #000 }
+
+/* MARK: The wall */
+#hero { position: relative; min-height: max(100svh, 700px); display: grid; place-items: center; overflow: clip }
+#wall { position: absolute; inset: 0; width: 100%; height: 100% }
+.middle { position: relative; display: grid; justify-items: center; text-align: center; padding: 72px var(--side) 56px; pointer-events: none }
+.middle > * { pointer-events: auto }
+.middle p { margin: 20px 0 24px; max-width: 480px; color: var(--shade) }
+.middle .row { justify-content: center }
+.middle .seat { height: 176px; width: 1px }
+#ask { display: flex; align-items: center; background: var(--paper); color: var(--ink); height: 44px; padding: 0 16px; width: 320px; max-width: 100%; position: relative; z-index: 12 }
+#ask input { flex: 1; min-width: 0; height: 100%; outline: 0; caret-color: var(--red); text-align: center; padding-bottom: 2px }
+#ask input::placeholder { color: var(--ink); opacity: 1 }
+#ask input:focus::placeholder { color: var(--faded) }
+#ask output { color: var(--faded); padding-bottom: 2px }
+#ask output:empty { display: none }
+#found { position: absolute; z-index: 6; left: 0; top: 0; width: 144px; text-align: center; transform-origin: 0 100%; cursor: pointer }
+#found canvas { width: 120px; height: 120px; margin: 0 auto 4px }
+#found figcaption { font-size: 22px; line-height: 24px; color: var(--shade); position: absolute; left: 50%; translate: -50% 0; white-space: nowrap }
+
+/* MARK: The cards */
+#desk { position: relative; padding: 144px max(var(--side), calc(50vw - 740px)) 0; height: 1130px }
+#desk .words { max-width: 640px }
+.words p { margin: 16px 0 24px; color: var(--dim); max-width: 560px }
+.chips { gap: 12px }
+#cards { position: absolute; inset: 0; pointer-events: none }
+.card { --s: 4px; --ink-of: var(--ink); --soft: color-mix(in srgb, var(--ink-of) 62%, var(--c)); --dark: color-mix(in srgb, var(--ink) 18%, var(--c));
+  position: absolute; pointer-events: auto; background: color-mix(in srgb, var(--ink) 30%, var(--c)); color: var(--ink-of); padding: 16px 20px 22px; touch-action: pan-y; user-select: none; -webkit-user-select: none; line-height: 24px }
+.card::before { content: ''; position: absolute; inset: 0 0 4px; background: var(--c); z-index: -1 }
+.card { isolation: isolate }
+.card .soft { color: var(--soft) }
+.card .big { font-size: 55px; line-height: 52px; white-space: nowrap }
+.card button { color: inherit }
+.card .dot { background: var(--dark); min-width: 40px; height: 36px; padding: 0 12px 2px }
+.card .dot.strong { background: var(--ink-of); color: var(--c) }
+.card .line { display: flex; justify-content: space-between; align-items: center; gap: 12px }
+@media (hover: hover) and (pointer: fine) { .card { cursor: grab; touch-action: none } .card.held { cursor: grabbing } .card.held { z-index: 4 } }
+.light { --ink-of: var(--ink) } .night { --ink-of: var(--paper); --dark: color-mix(in srgb, var(--ink) 34%, var(--c)) }
+.todo { display: flex; gap: 10px; width: 100%; text-align: left; padding: 2px 0; cursor: pointer }
+.todo i { flex: none; width: 18px; height: 18px; margin-top: 4px; border: 2px solid; position: relative }
+.todo[aria-checked=true] { color: var(--soft); text-decoration: line-through; text-decoration-thickness: 2px }
+.todo canvas { display: none; position: absolute; left: 0; top: -4px; width: 18px; height: 18px }
+.todo[aria-checked=true] canvas { display: block }
+.blocks { display: flex; gap: 4px; height: 12px; margin-top: 10px } .blocks i { flex: 1; background: var(--dark) } .blocks i.on { background: var(--ink-of) }
+.bars { display: flex; align-items: flex-end; gap: 14px; height: 150px; text-align: center } .bars div { flex: 1 } .bars i { display: block; background: color-mix(in srgb, var(--paper) 68%, var(--c)) } .bars .top i { background: var(--paper) }
+
+/* MARK: Any app */
+#apps { padding: 200px var(--side) 0; display: grid; grid-template-columns: minmax(300px, 380px) minmax(0, 900px); gap: 56px; justify-content: center; align-items: center }
+#key { margin-top: 8px; background: #B9AC88; padding: 0 0 10px; --s: 4px; color: var(--ink) }
+#key span { display: flex; align-items: center; gap: 12px; background: var(--paper); padding: 18px 28px 20px; box-shadow: inset 0 0 0 4px var(--shade); font-size: 33px; line-height: 36px }
+#key.down { padding: 6px 0 4px }
+#key.down span { background: var(--green); box-shadow: inset 0 0 0 4px var(--deep) }
+#screen { --s: 4px; position: relative; height: 620px; background: #3D9BE9; color: var(--ink) }
+#paper { position: absolute; inset: 0; width: 100%; height: 100% }
+.bar { position: relative; display: flex; gap: 24px; background: var(--paper); padding: 4px 20px 6px; } .bar b { font-weight: 400 } .bar span { color: var(--faded) }
+.window { --s: 4px; position: absolute; left: 32px; top: 68px; width: min(480px, 60%); min-height: 430px; background: #FFFDF4; padding: 0 28px 28px }
+.window .title { display: flex; gap: 8px; margin: 0 -28px 20px; padding: 14px 20px; background: var(--shade) } .window .title i { width: 12px; height: 12px; background: var(--red) } .window .title i + i { background: #FFC23C } .window .title i + i + i { background: var(--green) }
+.window h3 { font-size: 33px; line-height: 36px } .window p { margin-top: 12px } .window .soft { color: var(--faded); margin-top: 4px }
+.window .reply { border-top: 2px dashed #D8C9A6; padding-top: 16px; margin-top: 20px; white-space: pre-line; min-height: 128px }
+.reply.typing::after { content: ''; display: inline-block; width: 4px; height: 20px; background: var(--red); margin-left: 2px; vertical-align: -3px }
+.bubble { position: absolute; right: 24px; bottom: 124px; width: 330px }
+.bubble > div { --s: 4px; background: var(--paper); padding: 16px 20px 20px } .bubble .said { color: var(--faded) } .bubble .row { gap: 12px; margin-top: 12px }
+.bubble::after { content: ''; position: absolute; left: 50%; top: 100%; translate: -50% 0; width: 24px; height: 4px; background: var(--paper); box-shadow: 0 4px 0 -0px var(--paper); clip-path: polygon(0 0, 100% 0, 100% 4px, 20px 4px, 20px 8px, 4px 8px, 4px 4px, 0 4px) }
+.bubble:empty { display: none }
+#screen-seat { position: absolute; right: 189px; bottom: 20px }
+
+/* MARK: The hats */
+#jobs { padding: 200px var(--side) 0; display: grid; grid-template-columns: minmax(300px, 520px) minmax(0, 620px); gap: 56px; justify-content: center; align-items: center }
+.stage { height: 480px; position: relative } .stage .seat { position: absolute; left: 50%; bottom: 96px }
+#hats { margin-top: 32px }
+#hats button { font-size: 33px; line-height: 40px; padding: 6px 0; color: #7D776A; text-align: left }
+#hats p { height: 0; margin: 0; opacity: 0; color: var(--dim); overflow: hidden }
+#hats .on button { color: var(--green) }
+#hats .on p { height: auto; opacity: 1; padding-bottom: 12px }
+@media (hover: hover) { #hats li:not(.on) button:hover { color: var(--paper) } }
+
+/* MARK: The pond */
+#home { position: relative; padding: 220px var(--side) 0; min-height: 1080px; overflow: clip; margin-top: 60px }
+#home { padding-bottom: 380px }
+#pond { position: absolute; left: 0; bottom: 0; width: 100%; height: 100% }
+#home .words { position: relative; max-width: 1080px; margin: 0 auto }
+#home h2 { font-size: 88px; line-height: 88px }
+dl { display: grid; grid-template-columns: 1fr 1fr; gap: 28px 56px; margin: 64px 0 0 }
+dt { color: var(--lemon) } dd { color: var(--shade); max-width: 460px }
+#pond-seat { position: absolute; left: 50%; bottom: 164px }
+footer { position: absolute; left: 0; right: 0; bottom: 24px; display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 32px; padding: 0 var(--side) }
+footer a { text-decoration-thickness: 2px; text-underline-offset: 6px; text-decoration-color: #2E9A8E; padding: 6px 0 }
+
+/* MARK: The frog itself */
+#frog { position: absolute; left: 0; top: 0; z-index: 11; transform-origin: 0 0; pointer-events: none; will-change: transform }
+#hello { position: absolute; left: 0; top: 0; z-index: 11; width: 1px; height: 1px }
+#front { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 20; pointer-events: none }
+
+/* No room to leave them lying around: then they lie in rows. */
+@media (max-width: 1180px) {
+  #desk { height: auto; padding-top: 120px }
+  #cards { position: relative; inset: auto; margin-top: 128px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; grid-auto-flow: dense }
+  .card { position: relative !important; left: auto !important; top: auto !important; width: auto !important; padding: 14px 16px 20px; cursor: auto; touch-action: auto }
+  .card.wide { grid-column: span 2 } .bars { gap: clamp(4px, 1.2vw, 14px) } .bars div { min-width: 0 }
+  .mouse, #tidy { display: none }
+}
+@media (max-width: 1000px) {
+  #cards { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+  #apps, #jobs { grid-template-columns: minmax(0, 640px); gap: 40px; padding-top: 160px }
+  .stage { height: 270px } .stage .seat { bottom: 24px }
+  #hats { min-height: 372px }
+}
+@media (max-width: 760px) {
+  h1 { font-size: 44px; line-height: 44px } h2, #home h2 { font-size: 44px; line-height: 44px }
+  .middle { padding-top: 40px } .middle p { margin: 16px 0 }
+  .middle .seat { height: 150px }
+  #ask { width: 280px } #found canvas { width: 96px; height: 96px }
+  #cards { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .card .big { font-size: 44px; line-height: 44px } .card:not(.wide) .line { flex-wrap: wrap; gap: 6px } .bars { margin: 0 -6px }
+  #screen { height: 820px } .window { left: 12px; right: 12px; width: auto; top: 56px; padding: 0 18px 20px; min-height: 0 } .window .title { margin: 0 -18px 16px; padding: 12px 16px }
+  .bubble { left: 12px; right: 12px; width: auto; bottom: 112px } #screen-seat { right: 50% }
+  #home { padding-top: 160px } dl { grid-template-columns: 1fr; margin: 48px 0 0 } #home { padding-bottom: 340px }
+  #hats button { font-size: 33px }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }

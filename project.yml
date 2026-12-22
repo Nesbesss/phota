@@ -1,0 +1,57 @@
+name: Phota
+options:
+  deploymentTarget: { macOS: "15.0" }
+  generateEmptyDirectories: false
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: app.phota.mac
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "6.0"
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+    # Always signed by the same developer, so macOS remembers which folders Phota may open.
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "Apple Development"
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_ENTITLEMENTS: Phota/App/Phota.entitlements
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    # The models are used directly, so Xcode doesn't have to write code for them.
+    COREML_CODEGEN_LANGUAGE: None
+    # The script that builds the frog's hands reads the whole Hands folder.
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+  configs:
+    # Tens of thousands of springs need the optimizer, also while testing.
+    Debug: { SWIFT_OPTIMIZATION_LEVEL: "-O" }
+targets:
+  Phota:
+    type: application
+    platform: macOS
+    sources:
+      - path: Phota
+        excludes: ["Frog/MOTION.md", "Frog/frog.svg", "Draw/Shaders.msl", "Resources/PixelifySans-OFL.txt", "Brain/make", "Brain/Words.bin", "Brain/SigLIP2-LICENSE.txt"]
+      - { path: Phota/Frog/frog.svg, buildPhase: resources }
+      - { path: Phota/Draw/Shaders.msl, buildPhase: resources }
+      - { path: Phota/Resources/PixelifySans-OFL.txt, buildPhase: resources }
+      - { path: Phota/Brain/Words.bin, buildPhase: resources }
+      - { path: Phota/Brain/SigLIP2-LICENSE.txt, buildPhase: resources }
+      - { path: Phota/Frog/MOTION.md, buildPhase: none }
+    postBuildScripts:
+      # The frog's hands. They're only built again if something in them changed.
+      - name: Hands
+        script: '"$SRCROOT/Hands/build.sh" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Hands"'
+        basedOnDependencyAnalysis: false
+    info:
+      path: Phota/App/Info.plist
+      properties:
+        CFBundleDisplayName: Phota
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.photography
+        NSPhotoLibraryUsageDescription: The frog looks through your Photos library and shows what it finds. Your photos stay on your Mac.
+        NSAppleEventsUsageDescription: The frog plays, pauses and skips songs in your music app when you ask it to. You don't have to log in anywhere.
+        NSMicrophoneUsageDescription: The frog listens while you hold its key, and only then. What you say is turned into words on this Mac.
+        NSSpeechRecognitionUsageDescription: The frog turns what you say into words, on this Mac.
+        NSDesktopFolderUsageDescription: The frog finds your photos and files here. Photos stay on your Mac. Froggy agent only reads your files after you said yes.
+        NSDocumentsFolderUsageDescription: The frog finds your photos and files here. Photos stay on your Mac. Froggy agent only reads your files after you said yes.
+        NSDownloadsFolderUsageDescription: The frog finds your photos and files here. Photos stay on your Mac. Froggy agent only reads your files after you said yes.
