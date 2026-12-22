@@ -39,7 +39,12 @@ struct Pose {
 /// Puts the parts of frog.svg together for a pose.
 struct FrogArt {
     private let art: PixelSVG
-    private let green, dark, yellow, ink, red, balloon: UInt32
+    private var green, dark, yellow, ink, red, balloon: UInt32
+    /// The parts of its body in another colour. Hats stay the way they are.
+    private var body: [String: [Pixel]] = [:]
+    private let usual: (green: UInt32, dark: UInt32, yellow: UInt32, balloon: UInt32)
+    /// For its arms, when they are drawn somewhere else.
+    var skin: UInt32 { green }
 
     /// The frog's own tiny screen. (0, 0) is the pixel right under the middle of its feet.
     static let canvas = Canvas(width: 48, height: 44, originX: 24, originY: 38)
@@ -53,6 +58,26 @@ struct FrogArt {
         ink = art["mouth"][0].color
         red = art["tongue"][0].color
         balloon = art["throat"][0].color
+        usual = (green, dark, yellow, balloon)
+    }
+
+    private func part(_ id: String) -> [Pixel] { body[id] ?? art[id] }
+
+    /// Gives it another colour.
+    mutating func paint(_ skin: Looks.Skin) {
+        body = [:]
+        (green, dark, yellow, balloon) = usual
+        guard let p = skin.paint else { return }
+        let swap = [usual.green: p.skin, usual.dark: p.dark, usual.yellow: p.belly, usual.balloon: p.throat]
+        for id in ["belly", "leg-left", "leg-right", "hand-left", "hand-right", "jump-left", "jump-right", "chin", "head", "arm-left", "arm-right", "throat"] {
+            body[id] = art[id].map { Pixel(x: $0.x, y: $0.y, color: swap[$0.color] ?? $0.color) }
+        }
+        // The shadow of a hat lies on its skin, and its hands are on what it holds.
+        for (id, dots) in art.parts where body[id] == nil && dots.contains(where: { $0.color == usual.green || $0.color == usual.dark }) {
+            body[id] = dots.map { Pixel(x: $0.x, y: $0.y, color: $0.color == usual.green ? p.skin : $0.color == usual.dark ? p.dark : $0.color) }
+        }
+        if skin == .albino { for id in ["pupil-left", "pupil-right"] { body[id] = art[id].map { Pixel(x: $0.x, y: $0.y, color: 0xB3263A) } } }
+        (green, dark, yellow, balloon) = (p.skin, p.dark, p.belly, p.throat)
     }
 
     /// The pose in whole pixels.
@@ -83,15 +108,15 @@ struct FrogArt {
     func draw(_ p: Pose, into s: inout Canvas) {
         s.clear()
         let g = Grid(p)
-        func put(_ id: String, _ dx: Int = 0, _ dy: Int = 0) { for q in art[id] { s.set(q.x + dx, q.y + dy, q.color) } }
+        func put(_ id: String, _ dx: Int = 0, _ dy: Int = 0) { for q in part(id) { s.set(q.x + dx, q.y + dy, q.color) } }
 
         // The belly. Drawn by hand when it's empty, a ball once it has eaten.
         if p.fat > 0.06 {
             s.oval(0, -g.b - 0.4, g.a, g.b, green)
             s.oval(0, -g.b + 0.4, g.a - 1.2, g.b - 1, yellow, below: g.head - 6)
         } else {
-            let top = art["belly"].map(\.y).min()!
-            for k in 0..<max(0, -g.head) { for q in art["belly"] where q.y == top { s.set(q.x + g.shift, q.y - 1 - k, q.color) } }
+            let top = part("belly").map(\.y).min()!
+            for k in 0..<max(0, -g.head) { for q in part("belly") where q.y == top { s.set(q.x + g.shift, q.y - 1 - k, q.color) } }
             put("belly")
         }
 
@@ -113,7 +138,7 @@ struct FrogArt {
         if isAway {
             for x in [-4, 2] { for d in 0..<2 { s.set(x + d + g.shift - face / 2, -8 + g.head, dark) } }
         } else if g.jaw == 0 {
-            for q in art["mouth"] where abs(q.x + face) < 8 { s.set(q.x + g.shift + face, q.y + g.head, q.color) }
+            for q in part("mouth") where abs(q.x + face) < 8 { s.set(q.x + g.shift + face, q.y + g.head, q.color) }
         } else {
             for x in -6..<6 { s.set(x + g.shift, -6 + g.head, ink) }
             if g.jaw > 1, !p.tongueOut { for x in -3..<3 { s.set(x + g.shift, g.jaw - 6 + g.head, red) } }
@@ -131,12 +156,12 @@ struct FrogArt {
         var dy = g.head
         if p.sink > 0.5 {
             // The bulges drop by a pixel.
-            for q in art["head"] where q.y == -13 { s.set(q.x + g.shift, q.y + dy, nil); s.set(q.x + g.shift, q.y + dy + 1, green) }
+            for q in part("head") where q.y == -13 { s.set(q.x + g.shift, q.y + dy, nil); s.set(q.x + g.shift, q.y + dy + 1, green) }
             for x in [-7, -3, 2, 6] { s.set(x + g.shift, -12 + dy, nil) }
             dy += 1
         }
         for side in ["left", "right"] {
-            let white = art["eye-\(side)"], pupil = art["pupil-\(side)"]
+            let white = part("eye-\(side)"), pupil = part("pupil-\(side)")
             let left = white.map(\.x).min()!, top = white.map(\.y).min()!, size = white.map(\.y).max()! - top + 1
             func dot(_ x: Int, _ y: Int, _ color: UInt32) { if abs(left + x + face) < 8 { s.set(left + x + g.shift + face, top + y + dy, color) } }
 

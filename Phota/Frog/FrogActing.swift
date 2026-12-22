@@ -17,7 +17,7 @@ final class Frog {
         static let trance = (shut: 1700.0, rise: 1500.0, up: 3400.0)
     }
 
-    let art: FrogArt
+    private(set) var art: FrogArt
     private(set) var now = 0.0
     private var playing: [(move: Move, start: Double)] = []
 
@@ -42,7 +42,15 @@ final class Frog {
     /// Reduce Motion: a still frog that only looks and blinks.
     var calm = false
 
-    init(art: FrogArt) { self.art = art }
+    init(art: FrogArt) { self.art = art; self.art.paint(looks.skin); fit.jump(to: 1) }
+
+    /// The colour and the outfit you chose for it. A new outfit falls on its head.
+    private var looks = Looks.now, fit = Spring(0, response: 0.36, damping: 0.5)
+    private func dress() {
+        if Looks.now.skin != looks.skin { art.paint(Looks.now.skin) }
+        if Looks.now.outfit != looks.outfit { fit.jump(to: calm ? 1 : 0); fit.goal = 1 }
+        looks = Looks.now
+    }
 
     func place(at point: CGPoint, size: Double) {
         ground = point; self.size = size
@@ -133,6 +141,8 @@ final class Frog {
 
     func step(_ dt: Double) {
         now += dt * 1000
+        if looks != Looks.now { dress() }
+        fit.step(dt)
         eyeX.step(dt); eyeY.step(dt); alert.step(dt); fat.step(dt); sway.step(dt); groove.step(dt); phones.step(dt); shades.step(dt)
         for j in hats.keys { hats[j]!.step(dt) }
         chatter.goal = isTalking ? 1 : 0; chatter.step(dt)
@@ -204,6 +214,10 @@ final class Frog {
         func open(_ k: Double) { p.lids *= 1 - k }
         if groove.value > 0.01, !isPlaying(.hop), !isAloft { groove(&p, groove.value * live) }
         for (j, k) in hats where k.value > 0.05 { p.hats.append((j.hat!, clamp(k.value, 0, 1.06))) }
+        // What it wears for a job goes before what you gave it.
+        if looks.outfit == .shades { p.shades = max(p.shades, clamp(fit.value, 0, 1.06)) }
+        if looks.outfit == .phones { p.phones = max(p.phones, clamp(fit.value, 0, 1.06)) }
+        if let hat = looks.outfit.hat, p.hats.isEmpty { p.hats.append((hat, clamp(fit.value, 0, 1.06))) }
         if let job, !isPlaying(.hop), !isAloft { work(job, &p, live) }
         if chatter.value > 0.05 {
             // Uneven, the way people talk.

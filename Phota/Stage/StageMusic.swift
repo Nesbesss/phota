@@ -288,7 +288,7 @@ extension Stage {
         }
         if let hand = frog.hand {
             let pose = frog.pose(), from = frog.screen(CGPoint(x: -7, y: -4), pose)
-            pen.quads(pictures) { Limb.write(to: $0, from: SIMD2(from.x, from.y), to: SIMD2(hand.x, hand.y), frog: frog, color: 0x58C93B) }
+            pen.quads(pictures) { Limb.write(to: $0, from: SIMD2(from.x, from.y), to: SIMD2(hand.x, hand.y), frog: frog, color: frog.art.skin) }
         }
     }
 }

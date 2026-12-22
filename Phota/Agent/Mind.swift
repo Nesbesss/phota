@@ -37,6 +37,7 @@ nonisolated struct Mind: Equatable, Sendable {
         let plain = said.lowercased().split { !($0.isLetter || $0.isNumber) }.joined(separator: " ")
         return plain.wholeMatch(of: #/(?:froggy |phota )?(?:(?:show me|show|change|see) (?:my |your |the |froggy |phota )|open (?:your |froggy |phota )|(?:my|your|froggy|phota) )?(?:settings|preferences|instellingen|voorkeuren)|(?:show|change) settings/#) != nil
             || plain.wholeMatch(of: #/(?:can i |i want to |please )?(?:change|switch|pick|choose|set|verander|wissel|kies)(?: (?:the|your|my|a|another|je|het|een|ander))* (?:claude )?(?:model|effort|model and effort|model en effort)(?: please)?/#) != nil
+            || plain.wholeMatch(of: #/(?:can i |i want to |please )?(?:change|pick|choose|set|customize|verander|wissel|kies)(?: (?:the|your|my|a|another|je|jouw|mijn|de|het|een|andere?))* (?:background|colou?r|skin|outfit|looks?|achtergrond|kleur|uiterlijk)(?: please)?/#) != nil
             || plain.wholeMatch(of: #/(?:what|which|welk) (?:claude )?(?:model|effort) (?:are you|do you use|are you using|is this|ben je|gebruik je)(?: on| now)?/#) != nil
     }
 }

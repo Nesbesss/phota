@@ -120,7 +120,8 @@ final class Songs {
             func short(_ s: String) -> String { var s = s.lowercased(); while font.width(s) > most, s.count > 3 { s = String(s.dropLast(s.hasSuffix("..") ? 3 : 1)) + ".." }; return s }
             let title = short(c.song.title), artist = short(c.song.artist)
             font.write(String(title.prefix(Int((shown * Double(title.count)).rounded(.up)))), -font.width(title) / 2, 1, selected == nil || isChosen ? Style.paper : 0x9B937C, on: &canvas)
-            if shown == 1 { font.write(artist, -font.width(artist) / 2, 14, isChosen ? Style.inks[1] : 0x7A7058, on: &canvas) }
+            if shown == 1 { font.write(artist, -font.width(artist) / 2, 14, isChosen ? Style.inks[1] : Looks.now.scene == .plain ? 0x7A7058 : 0xD8C9A6, on: &canvas) }
+            if Looks.now.scene != .plain { canvas.addEdge(Style.ink) }
             pen.canvas(canvas, id: 30 + n, at: CGPoint(x: c.x.value.rounded(), y: (c.y.value + c.side.value / 2 + 16).rounded()), pixel: Style.perch.text)
         }
     }

@@ -909,7 +909,7 @@ final class Visitor: Host {
         case .here: return .words(isPuzzled ? "" : "ask me anything")
         case .talk:
             if isNaming { return .words(along.name.isEmpty ? "what shall i call it?" : along.name) }
-            if paper.isOpen, paper.kind == .settings { return .words(paper.hasMore ? "scroll for the rest" : "how shall i think?") }
+            if paper.isOpen, paper.kind == .settings { return .words(paper.hasMore ? "scroll for the rest" : "make me yours") }
             if paper.isOpen, paper.kind == .tricks { return .words(tricks.all.isEmpty ? "show me something" : "what shall i do?") }
             if paper.isOpen, paper.kind != .talk { return .words(paper.kind == .book ? "my notebook" : paper.has("start-watching") ? "i can't wait" : paper.has("allow-watching") ? "just one switch" : paper.has("typing") ? "press ⌘v" : paper.has("microphone") ? "i'm all ears" : "nice to meet you") }
             return .words(!froggy.requests.isEmpty && isBusy ? "yes or no?" : isBusy ? "esc to stop me" : paper.hasMore ? "scroll to read it all" : "ask me anything")

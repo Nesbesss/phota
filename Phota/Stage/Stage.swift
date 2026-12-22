@@ -21,12 +21,13 @@ final class Stage {
     let setup = Setup()
     private var huntsAt: Double?
     private var frogCanvas = FrogArt.canvas
+    private let backdrop = Backdrop()
     private let medium = Shelf(.medium, count: 1024), large = Shelf(.large, count: 192)
 
     /// Where to look, and whether to ask for the Photos library.
     var folders = Library.everywhere, withPhotos = true
     /// Reduce Motion: nothing flies, things simply appear.
-    var calm = false { didSet { frog.calm = calm; wall.calm = calm; preview.calm = calm; menu.calm = calm; desk.calm = calm; deck.calm = calm; songs.calm = calm; paper.calm = calm; book.calm = calm; hat.calm = calm; cog.calm = calm; froggy.shelf.calm = calm } }
+    var calm = false { didSet { frog.calm = calm; backdrop.calm = calm; wall.calm = calm; preview.calm = calm; menu.calm = calm; desk.calm = calm; deck.calm = calm; songs.calm = calm; paper.calm = calm; book.calm = calm; hat.calm = calm; cog.calm = calm; froggy.shelf.calm = calm } }
 
     private(set) var size = CGSize(width: 1280, height: 800), scale = 2.0
     private struct Look { var aspect: Float = 1, average: UInt32 = 0, ink = 0 }
@@ -157,6 +158,7 @@ final class Stage {
         guard size != self.size || scale != self.scale || !label.isPlaced else { return }
         let isFirst = !label.isPlaced
         self.size = size; self.scale = scale
+        backdrop.resize(size)
         isStale = true
         label.room = size.width
         desk.resize(size)
@@ -764,7 +766,7 @@ final class Stage {
         let wasMoving = wall.isMoving || flies.isBusy || trance.isBusy || label.isMoving || medium.isSharpening(now: now) || large.isSharpening(now: now)
         frog.step(dt)
         if seat == .label, !isRiding, ![.menu, .songs, .setup].contains(scene) { frog.follow(label.top.y) }
-        let hasRippled = setup.pond.step(dt)
+        let hasRippled = setup.pond.step(dt), hasBackdrop = backdrop.step(dt)
         let isTidy = desk.step(dt, isShown: scene == .menu)
         label.text = caption()
         let words = label.canvas.pixels
@@ -779,7 +781,7 @@ final class Stage {
         frog.art.draw(pose, into: &frogCanvas)
         isLively = wasMoving || wall.isMoving || flies.isBusy || label.isMoving || menu.isMoving || froggy.shelf.isMoving || isOpen || preview.isPlaying || reel.isPlaying || hasStripMoved || isTidy || grip != nil || songs.isOpen || deck.isMoving || show != nil || frog.isAloft || frog.isPlaying(.hop) || setup.pond.isLively || ![.home, .menu, .songs, .talk, .wall, .nothing, .setup].contains(scene)
         defer { isStale = false }
-        return isStale || isLively || hasRippled || hasTurned || hasPlayed || hasMusic || hasFroggy || words != label.canvas.pixels || before != frogCanvas.pixels
+        return isStale || isLively || hasRippled || hasTurned || hasPlayed || hasMusic || hasFroggy || hasBackdrop || words != label.canvas.pixels || before != frogCanvas.pixels
     }
 
     /// The frog floats, and the photos ripple around it.
@@ -839,7 +841,7 @@ final class Stage {
             if !typed.isEmpty { return .asked(typed.count > 64 ? "..." + typed.suffix(60) : typed, hint) }
             if let notice, now < notice.until { return .words(notice.text) }
             if let c = talk.card, c.isKept, paper.isOpen, paper.isEmpty, !froggy.isBusy { return .words(c.canRenew || !c.isAllDone ? "tell me what to change" : "all done!") }
-            if paper.isOpen, paper.kind != .talk { return .words(paper.kind == .book ? "my notebook" : paper.kind == .settings ? (paper.hasMore ? "scroll for the rest" : "how shall i think?") : paper.kind == .tricks ? (froggy.tricks.all.isEmpty ? "show me something" : "what shall i do?") : paper.hasMore ? "scroll to read it all" : "nice to meet you") }
+            if paper.isOpen, paper.kind != .talk { return .words(paper.kind == .book ? "my notebook" : paper.kind == .settings ? (paper.hasMore ? "scroll for the rest" : "make me yours") : paper.kind == .tricks ? (froggy.tricks.all.isEmpty ? "show me something" : "what shall i do?") : paper.hasMore ? "scroll to read it all" : "nice to meet you") }
             return .words(!froggy.requests.isEmpty ? "yes or no?" : froggy.isBusy ? "esc to stop me" : newsLine ?? "ask me anything")
         case .leave: return .words("yum")
         case .burst: return .count(everything.count, everything.count == 1 ? "photo" : "photos")
@@ -1320,6 +1322,8 @@ final class Stage {
 
     func draw(into target: MTLTexture, then finish: (MTLCommandBuffer) -> Void) {
         renderer.draw(into: target, size: size, scale: scale, room: library.items.count + 6000, then: finish) { pen in
+            // The pond of the first time has a sky of its own.
+            if !preview.coversWall, scene != .setup, !setup.pond.isThere { backdrop.draw(pen, pictures) }
             if !preview.coversWall {
                 pen.quads(pictures) { out in wall.write(to: out, size: size, sharp: sharp) }
                 if scene == .wall, let i = reel.item, let r = wall.frame(of: i) { reel.draw(pen, in: r, aspect: looks[i].aspect, corner: Style.step(r.width)) }

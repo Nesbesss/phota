@@ -276,7 +276,8 @@ final class Menu {
             let isChosen = selected == n, words = String(c.name.prefix(Int((shown * Double(c.name.count)).rounded(.up)))), number = c.all.count.formatted(.number.locale(Locale(identifier: "en")))
             var canvas = Canvas(width: 130, height: 26, originX: 65)
             font.write(words, -font.width(c.name) / 2, 1, selected == nil || isChosen ? Style.paper : 0x9B937C, on: &canvas)
-            if shown == 1 { font.write(number, -font.width(number) / 2, 14, isChosen ? Style.inks[1] : 0x7A7058, on: &canvas) }
+            if shown == 1 { font.write(number, -font.width(number) / 2, 14, isChosen ? Style.inks[1] : Looks.now.scene == .plain ? 0x7A7058 : 0xD8C9A6, on: &canvas) }
+            if Looks.now.scene != .plain { canvas.addEdge(Style.ink) }
             pen.canvas(canvas, id: 20 + n, at: CGPoint(x: c.x.value.rounded(), y: (c.y.value + c.side.value / 2 + 16).rounded()), pixel: u)
         }
     }
