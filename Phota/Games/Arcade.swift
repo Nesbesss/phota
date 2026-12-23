@@ -9,6 +9,8 @@ enum Arcade {
     /// Lines come in: first the game, and then for every step which keys are down. Pictures go out.
     static func run() -> Never {
         guard let first = readLine(strippingNewline: true), let j = try? JSONDecoder().decode(JSON.self, from: Data(first.utf8)), let box = JSContext() else { exit(2) }
+        // Without Phota there's nobody to play for, not even in the middle of a loop that never ends.
+        Thread.detachNewThread { while getppid() > 1 { usleep(400_000) }; _exit(0) }
         let w = Int(j["w"].number ?? 0), h = Int(j["h"].number ?? 0)
         guard (8...240).contains(w), (8...160).contains(h) else { exit(2) }
         var trouble: String?
