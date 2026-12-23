@@ -42,7 +42,7 @@ final class Frog {
     /// Reduce Motion: a still frog that only looks and blinks.
     var calm = false
 
-    init(art: FrogArt) { self.art = art; self.art.paint(looks.skin); fit.jump(to: 1) }
+    init(art: FrogArt) { self.art = art; self.art.paint(looks.skin); fit.jump(to: 1); self.art.age = Growth.shown }
 
     /// The colour and the outfit you chose for it. A new outfit falls on its head.
     private var looks = Looks.now, fit = Spring(0, response: 0.36, damping: 0.5)
@@ -50,6 +50,25 @@ final class Frog {
         if Looks.now.skin != looks.skin { art.paint(Looks.now.skin) }
         if Looks.now.outfit != looks.outfit { fit.jump(to: calm ? 1 : 0); fit.goal = 1 }
         looks = Looks.now
+    }
+
+    /// It's growing: from what, to what, and since when. You hear when it's done.
+    private var turning: (from: Growth.Age, to: Growth.Age, start: Double)?
+    var onGrown: (Growth.Age) -> Void = { _ in }, onTurn: () -> Void = {}
+    var isTurning: Bool { turning != nil }
+    private func grow() {
+        if turning == nil, art.age != Growth.shown {
+            guard !calm else { art.age = Growth.shown; return onGrown(art.age) }
+            // Not in the middle of a jump, or with something in its mouth.
+            guard !isPlaying(.hop), !isAloft, tongue == 0, fat.value < 0.05 else { return }
+            turning = (art.age, Growth.shown, now); onTurn()
+        }
+        guard let t = turning else { return }
+        let ms = now - t.start
+        // Back and forth, quicker and quicker, and then it stays.
+        art.isFlash = ms > 150 && ms < 1750
+        art.age = ms < 350 ? t.from : ms > 1500 ? t.to : Int(pow((ms - 350) / 1150, 1.7) * 11) % 2 == 0 ? t.from : t.to
+        if ms > 1750 { turning = nil; art.isFlash = false; art.age = t.to; play(.wake); onGrown(t.to) }
     }
 
     func place(at point: CGPoint, size: Double) {
@@ -90,9 +109,12 @@ final class Frog {
     /// Its mouth is open right now, because it's singing.
     var isSinging: Bool { groove.value > 0.5 && dance == .sing }
 
+    /// It holds something up for you: a photo, or a parcel.
+    var isLifting = false
+
     /// A job. It has something to wear for most of them.
     enum Job: CaseIterable {
-        case thinking, searching, reading, surfing, building, writing, asking, sleeping, conjuring, watching, hiding
+        case thinking, searching, reading, surfing, building, writing, asking, sleeping, conjuring, watching, hiding, shooting, carrying
         var hat: String? { switch self { case .searching: "detective"; case .reading: "spectacles"; case .surfing: "snorkel"; case .building: "helmet"; case .sleeping: "nightcap"; case .conjuring: "tophat"; case .watching: "spectacles"; default: nil } }
     }
     var job: Job? { didSet { if job != oldValue { started = now; lastStir = now; for j in Job.allCases { hats[j]?.goal = j == job ? 1 : 0 } } } }
@@ -142,6 +164,7 @@ final class Frog {
     func step(_ dt: Double) {
         now += dt * 1000
         if looks != Looks.now { dress() }
+        grow()
         fit.step(dt)
         eyeX.step(dt); eyeY.step(dt); alert.step(dt); fat.step(dt); sway.step(dt); groove.step(dt); phones.step(dt); shades.step(dt)
         for j in hats.keys { hats[j]!.step(dt) }
@@ -206,6 +229,8 @@ final class Frog {
         // Nobody around: it nods off. Any movement wakes it.
         p.lids = 0.4 * seg(now, lastStir + 14000, lastStir + 15500, travel) * (1 - clamp(alert.value))
 
+        p.tail = now / (isAloft || isPlaying(.hop) ? 60 : 210) * live; p.wag = 1 + 0.6 * clamp(alert.value)
+        p.lifts = isLifting
         p.inAir = isAloft || (leap > 0.06 && leap < 0.94)
         p.stretch *= (1 + 0.12 * sin(leap * .pi)) * (1 - 0.17 * max(0, 1 - rest / 0.13) * live)
         p.lean += clamp(sway.value, -24, 24) * live
@@ -397,6 +422,15 @@ final class Frog {
             let since = now - jots, n = Int(since / 90) % 6
             if isOn { p.holds.append(("pad", 0, 0)); p.holds.append(since < 900 ? ("pencil", [0, -1, -1, -2, -3, -1][n], [0, 0, 1, 0, 1, 0][n]) : ("pencil", 2, -1)) }
             if since < 900 { p.lookX = mix(p.lookX, 0.2, k); p.lookY = 1 }
+        case .shooting:
+            // Click!
+            p.holds.append(("camera", 0, 0))
+            p.lean += 3 * wave(t, 900) * k
+            p.stretch *= 1 - 0.10 * flow(t, [(0, 0), (90, 1), (260, 0), (900, 0)]) * live
+        case .carrying:
+            p.holds.append(("parcel", 0, 0))
+            p.lookX = mix(p.lookX, 0.2, k * 0.5); p.lookY = mix(p.lookY, wave(t, 2600) > 0.4 ? 1 : -0.2, k)
+            p.stretch *= 1 + 0.03 * wave(t, 1300) * k
         case .hiding:
             if isOn { p.holds.append(("cover", 0, 0)) }
             p.lids = max(p.lids, seg(t, 0, 200))

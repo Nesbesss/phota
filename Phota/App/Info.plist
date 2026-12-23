@@ -24,6 +24,8 @@
 	<string>public.app-category.photography</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>The frog plays, pauses and skips songs in your music app when you ask it to. You don't have to log in anywhere.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>The frog shows your day on a card, croaks before something starts, and answers when you ask about your plans. It only adds something after you said yes.</string>
 	<key>NSDesktopFolderUsageDescription</key>
 	<string>The frog finds your photos and files here. Photos stay on your Mac. Froggy agent only reads your files after you said yes.</string>
 	<key>NSDocumentsFolderUsageDescription</key>

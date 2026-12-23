@@ -43,6 +43,11 @@ extension Stage: Host {
         }
         froggy.shelf.onChange = { [unowned self] in if scene == .menu { layCards() } }
         froggy.shelf.onRing = { [unowned self] in ring($0) }
+        Agenda.shared.onSoon = { [unowned self] e, m in soon(e, m) }
+        updater.onChange = { [unowned self] in updateChanged(); redraw() }
+        focus.onPhase = { [unowned self] in focusChanged($0) }
+        frog.onTurn = { [unowned self] in sounds.wakeUp(); sounds.bloom(2) }
+        frog.onGrown = { [unowned self] age in guard [.menu, .talk, .wall, .songs].contains(scene) else { return }; sounds.tada(); frog.hop(height: 40); mention(Growth.words(age), for: 6); say(Growth.words(age)) }
         froggy.shelf.onTurn = { [unowned self] in sounds.turned($0) }
         froggy.tricks.onChange = { [unowned self] in showHat() }
         froggy.jobs.onNews = { [unowned self] in bring() }
@@ -138,6 +143,7 @@ extension Stage: Host {
     }
 
     func leaveTalk() {
+        if dinner.isAsking { return stopAsking() }
         if froggy.isBusy { froggy.interrupt() }
         // A card you were looking at goes back to its place.
         if let c = talk.card, c.isKept, paper.isOpen, let r = paper.frame(of: c) { coming = (c, CGPoint(x: r.midX, y: r.midY)); paper.gone = c }
@@ -182,7 +188,7 @@ extension Stage: Host {
 
     /// You're here, and it has something for you. It holds on to it until you've seen it.
     func bring() -> Bool {
-        guard [.menu, .wall, .songs, .talk].contains(scene), since > 1.2, grip == nil, typed.isEmpty, !froggy.isBusy, let line = newsLine else { return false }
+        guard [.menu, .wall, .songs, .talk].contains(scene), since > 1.2, !focus.isNapping, grip == nil, typed.isEmpty, !froggy.isBusy, let line = newsLine else { return false }
         newsAt = now
         sounds.news()
         if scene == .menu { frog.play(.wake); if !frog.isAloft { frog.hop(height: 34) } } else { notice = (line, now + 12) }
@@ -266,6 +272,23 @@ extension Stage: Host {
 
     func openCard(_ c: Card) { notice = nil; let f = froggy.shelf.frame(c); show(kept: c, from: CGPoint(x: f.midX, y: f.midY)) }
 
+    /// Something in your calendar starts in a few minutes.
+    func soon(_ e: Agenda.Event, _ minutes: Int) {
+        sounds.croak(); sounds.news()
+        frog.play(.croak); if !frog.isAloft { frog.hop(height: 34) }
+        if let c = froggy.shelf.cards.first(where: \.hasAgenda) { froggy.shelf.knock(c.number, 200) }
+        let words = "\(e.title.lowercased()) in \(minutes == 1 ? "a minute" : "\(minutes) minutes")"
+        mention(words, for: 14); say(words)
+    }
+
+    /// It fell asleep, or it woke up.
+    func focusChanged(_ p: Focus.Phase) {
+        guard p == .done || p == .ready else { return }
+        sounds.wakeUp(); sounds.ring()
+        frog.play(.wake); if !frog.isAloft { frog.hop(height: 40) }
+        say(focus.line ?? "")
+    }
+
     /// A timer is done.
     func ring(_ c: Card) {
         sounds.ring()
@@ -300,9 +323,10 @@ extension Stage: Host {
             job = workJob()
         } else if scene == .menu, grip == nil, !box.isPlaying, seat == .label {
             let isOver = pointer.map(frog.contains) ?? false
-            if jobs.working != nil, since > 0.6 { job = isOver ? nil : Self.wear(jobs.doing.what) } else if froggy.learner.isLearning, since > 2 { job = isOver ? nil : .reading } else if since > 75, !isOver, !(5..<23).contains(Calendar.current.component(.hour, from: .now)) { job = .sleeping }
+            if memories.isUp { job = nil } else if focus.isNapping, since > 0.6 { job = isOver ? nil : .sleeping } else if dinner.part != nil { job = .searching } else if case .fetching = updater.state { job = .building } else if updater.news != nil, since > 1 { job = .carrying } else if jobs.working != nil, since > 0.6 { job = isOver ? nil : Self.wear(jobs.doing.what) } else if froggy.learner.isLearning, since > 2 { job = isOver ? nil : .reading } else if since > 75, !isOver, !(5..<23).contains(Calendar.current.component(.hour, from: .now)) { job = .sleeping }
         }
         if scene == .setup { job = setupJob() }
+        if scene == .wall, now < studio.until { job = .shooting }
         dress(for: job)
         unwrap()
         frog.isTalking = scene == .talk && paper.isOpen && paper.kind == .talk && !paper.isTold
@@ -322,7 +346,9 @@ extension Stage: Host {
         if let (c, hit) = froggy.shelf.over {
             if froggy.shelf.wrapped.contains(c.number) { return "for you" }
             switch hit {
-            case .check, .less, .more, .button, .row: return nil
+            case .check, .less, .more, .button, .row, .calendar: return nil
+            case .game: return c.isPlaying ? nil : "play " + c.title
+            case .event: return "join it"
             case .fold: return c.isFolded ? "unfold it" : "fold it"
             case .photo: return c.photos.isEmpty ? "looking for photos" : "see all \(c.photos.count)"
             case .body: if let j = jobs.job(for: c) { return "new " + j.when(now: Jobs.now) }; if c.isFolded { return "unfold it" }; if c.isAlive { return "live" }; return c.spec.source != nil ? c.fetched.map { "from " + Fill.ago($0) } ?? "looking" : "click to change it"

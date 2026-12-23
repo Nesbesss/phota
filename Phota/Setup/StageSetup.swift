@@ -90,6 +90,8 @@ extension Stage {
         typed = ""; notice = state == .later ? ("finish it later in the froggy menu", now + 5) : nil
         frog.job = nil; frog.phones.goal = 0
         setup.pond.close(); sounds.pond(false)
+        // It hops out of the water. For that you need legs.
+        if state != .later { Growth.did(.arrived) }
         leavePond(hunting: hunting)
     }
 
@@ -192,6 +194,7 @@ extension Stage {
     // MARK: What you do
 
     func pressMore(_ button: String) {
+        if press(album: button) { return }
         guard scene == .setup else { return }
         switch button {
         case "set-name":

@@ -51,5 +51,12 @@ nonisolated final class PhotosLibrary: @unchecked Sendable {
         return box.asset
     }
 
+    /// Into its recently deleted album. macOS asks you first. False if you said no.
+    @concurrent func remove(_ list: [Int]) async -> Bool {
+        let gone = list.filter(assets.indices.contains).map { assets[$0] }
+        guard !gone.isEmpty else { return false }
+        return (try? await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(gone as NSArray) }) != nil
+    }
+
     func name(_ i: Int) -> String { PHAssetResource.assetResources(for: assets[i]).first?.originalFilename ?? "" }
 }

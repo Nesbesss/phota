@@ -10,7 +10,7 @@ nonisolated struct Manners: Sendable {
 
     /// Passwords, keys, and what other apps keep about you.
     private static let secretFolders = [
-        ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".okta", ".config/gcloud", ".config/gh", ".password-store", ".claude", ".codex", ".netrc", ".npmrc", ".pypirc", ".pgpass", ".claude.json", ".git-credentials", ".zsh_history", ".bash_history",
+        ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".okta", ".config/gcloud", ".config/gh", ".password-store", ".claude", ".codex", ".netrc", ".npmrc", ".pypirc", ".pgpass", ".claude.json", ".git-credentials", ".zsh_history", ".bash_history", ".phota-release",
         "Library/Keychains", "Library/Cookies", "Library/Mail", "Library/Messages", "Library/Safari", "Library/Accounts", "Library/IdentityServices", "Library/HTTPStorages", "Library/WebKit",
         "Library/Application Support/Google", "Library/Application Support/Firefox", "Library/Application Support/Arc", "Library/Application Support/BraveSoftware", "Library/Application Support/Microsoft Edge", "Library/Application Support/Chromium",
         "Library/Application Support/1Password", "Library/Application Support/Bitwarden", "Library/Application Support/com.apple.TCC", "Library/Application Support/AddressBook", "Library/Application Support/CallHistoryDB",

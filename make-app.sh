@@ -11,9 +11,11 @@ command -v xcodegen >/dev/null && xcodegen generate --quiet
 xcodebuild -project Phota.xcodeproj -scheme Phota -configuration Release -derivedDataPath "$build" -quiet build CODE_SIGNING_ALLOWED=NO
 who=${PHOTA_SIGN:-$(security find-identity -v -p codesigning | awk '/Apple Development/ {print $2; exit}')}
 app="$build/Build/Products/Release/Phota.app"
+chain=(${PHOTA_CHAIN:+--keychain} $PHOTA_CHAIN)
+seal() { local said; said=$(codesign --force --options runtime --timestamp=none $chain --sign "${who:--}" "$@" 2>&1) || { echo "$said"; return 1 } }
 # From the inside out: first the frog's hands, then the app around them.
-codesign --force --options runtime --timestamp=none --identifier app.phota.hands --sign "${who:--}" "$app/Contents/Resources/Hands/scripts/nassimdive-mac" 2>/dev/null
-codesign --force --options runtime --timestamp=none --entitlements Phota/App/Phota.entitlements --sign "${who:--}" "$app" 2>/dev/null
+seal --identifier app.phota.hands "$app/Contents/Resources/Hands/scripts/nassimdive-mac"
+seal --entitlements Phota/App/Phota.entitlements "$app"
 mkdir -p "$out"
 rm -rf "$out/Phota.app"
 cp -R "$app" "$out/Phota.app"

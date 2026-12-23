@@ -37,7 +37,7 @@ final class VisitorPanel: NSPanel {
 final class VisitorView: PixelView, NSDraggingSource, NSWindowDelegate {
     let visitor: Visitor
     private let metal = CAMetalLayer()
-    private var link: CADisplayLink?, last = 0.0, isFast = true, isSwitching = false, pressed: CGPoint?, isHolding = false, watcher: Any?
+    private var link: CADisplayLink?, last = 0.0, isFast = true, isSlow = false, isSwitching = false, pressed: CGPoint?, isHolding = false, watcher: Any?
     private var panel: VisitorPanel? { window as? VisitorPanel }
 
     init(visitor: Visitor) {
@@ -57,6 +57,7 @@ final class VisitorView: PixelView, NSDraggingSource, NSWindowDelegate {
         visitor.onHide = { [unowned self] in hide() }
         visitor.onKeys = { [unowned self] in keys($0) }
         visitor.here = { [unowned self] in here($0) }
+        visitor.onShare = { [unowned self] file, r in NSSharingServicePicker(items: [file]).show(relativeTo: r, of: self, preferredEdge: .minY) }
         visitor.there = { [unowned self] in there($0) }
         visitor.screen = { [unowned self] in (window?.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) ?? CGMainDisplayID() }
     }
@@ -181,9 +182,11 @@ final class VisitorView: PixelView, NSDraggingSource, NSWindowDelegate {
         let isNew = visitor.step(dt)
         placeButton()
         guard visitor.mood != .away else { return }
-        if visitor.isLively != isFast {
-            isFast = visitor.isLively
-            link.preferredFrameRateRange = isFast ? CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120) : CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+        // Asleep it hardly moves, so your battery can sleep too.
+        let slow = visitor.mood == .nap && !visitor.isLively
+        if visitor.isLively != isFast || slow != isSlow {
+            isFast = visitor.isLively; isSlow = slow
+            link.preferredFrameRateRange = isSlow ? CAFrameRateRange(minimum: 6, maximum: 12, preferred: 10) : isFast ? CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120) : CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
         }
         guard isNew else { return }
         guard let drawable = metal.nextDrawable() else { return visitor.redraw() }
@@ -235,8 +238,9 @@ final class VisitorView: PixelView, NSDraggingSource, NSWindowDelegate {
 
     override func keyDown(with event: NSEvent) {
         if event.modifierFlags.contains(.control) { return }
-        _ = visitor.key(event.keyCode, event.characters ?? "")
+        _ = visitor.key(event.keyCode, event.characters ?? "", again: event.isARepeat)
     }
+    override func keyUp(with event: NSEvent) { Console.now?.up(event.keyCode, event.characters ?? "") }
 
     @objc func paste(_ sender: Any?) {
         if eat(.general) { return }

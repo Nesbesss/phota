@@ -68,6 +68,14 @@ final class Library {
         self.scan = nil
     }
 
+    /// One that isn't in any list, but that can be looked at.
+    func adopt(_ item: Item) -> Int {
+        if let i = numbers[item.key] { return i }
+        numbers[item.key] = items.count
+        items.append(item); seen.append(-1)
+        return items.count - 1
+    }
+
     private func add(_ item: Item) {
         guard let i = numbers[item.key] else {
             numbers[item.key] = items.count

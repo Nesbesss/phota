@@ -12,11 +12,20 @@ The frog can do more than photos:
 
 - **Music.** Type a song and it plays in Spotify or Apple Music. No extra login.
 - **Cards.** Ask for the weather, your trains or a shopping list and it makes a card. Keep the ones you like, and drag them where you want.
+- **Your day.** Say *what's on today* and your calendar is on a card. The frog croaks five minutes before something starts.
+- **Games.** *Play snake*, right on a card. Or make one up: *a game where a cat jumps over boxes*.
+- **Swapping cards.** Give a card to a friend. It becomes a picture, and when they drop that on their Phota, the card works.
+- **Memories.** Some mornings it holds up a photo from this day, years ago.
+- **The photo booth.** Open a photo and click the frog. Now it's pixel art.
+- **Cleaning up.** Say *clean up my photos*. It finds doubles and blurry ones, and eats the ones you say yes to. They end up in the Trash.
+- **Focus.** Say *focus 25*. It naps next to you while you work, and wakes you for a break.
 - **Every app.** Tap the right ⌘ key anywhere and ask. Hold the right ⌥ key and talk, and it types what you say.
 - **Tricks.** Say "watch me", show it something once, and it does it for you after that.
 - **While you're away.** It makes cards and reminds you of things.
 
-It asks before it sends, buys, deletes or changes anything.
+It asks before it sends, buys, deletes or changes anything. And it starts as a tadpole: it grows while you use it.
+
+![Cards on the desk: a calendar, a game and a record player](docs/app-games.png)
 
 ![The frog shows you around the first time, in a pond at night](docs/app-setup.png)
 
@@ -35,6 +44,8 @@ This frog isn't registered with Apple, so your Mac stops it the first time:
 3. Next to the line about Phota, click Open Anyway.
 
 If you'd rather not do that, build it yourself.
+
+After that it updates itself. When there's a new version, the frog comes with a parcel and asks if you want it. It only takes one that's signed with the same key as the Phota you have. (Version 0.1 couldn't do that yet, so download 0.2 yourself once.)
 
 ## Building it
 
@@ -57,7 +68,12 @@ These do go out:
 | You ask the frog something | Your question, and what it needs to read to answer it | Claude, through your own Claude Code |
 | You said yes to the frog getting to know you | What it reads in your files to write its notebook | Claude, through your own Claude Code |
 | You look up a song | The words you typed, or the title and artist | iTunes, ListenBrainz, Wikidata, Spotify, LRCLIB (lyrics) |
+| Once a day | "What's the newest version?" You can switch this off in the settings | GitHub |
 | You keep a live card | A city, a currency or a coin | Open-Meteo, Frankfurter, CoinGecko |
+
+Your calendar only goes to Claude when you ask the frog about your plans. The card with your day never leaves your Mac.
+
+A game from someone else runs in a closed box: no files, no internet, no other programs ([`Arcade.swift`](Phota/Games/Arcade.swift)). And before you keep a card from someone else, you see where it looks and what its buttons do.
 
 You can read the frog's notebook, erase it, or tell it to stop. It keeps away from places like your password manager, browser profiles and address book, and filters out what looks like a key or password ([`Manners.swift`](Phota/Agent/Manners.swift)).
 
@@ -71,6 +87,8 @@ The app is Swift, drawn with Metal, without packages from others.
 | `Phota/Brain` | Looking at photos and understanding questions, on your Mac |
 | `Phota/Stage` | Everything on the screen |
 | `Phota/Cards` | The cards, and how the frog makes them |
+| `Phota/Games` | The games, and the box they run in. [`snake.js`](Phota/Games/snake.js) is a good one to start with |
+| `Phota/Update` | How it updates itself |
 | `Phota/Agent` | Talking to Claude Code, the notebook, and what the frog may do |
 | `Phota/Visit` | The frog in other apps |
 | `Hands` | Clicking and typing, with [nassimdive](https://github.com/Nesbesss/nassimdive) |

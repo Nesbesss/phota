@@ -17,19 +17,21 @@ extension Host {
         }
         let look = Looks.now
         let looks: [Paper.Block] = [.part("frog", "my colour")] + trays(Looks.Skin.allCases.map(\.rawValue), Looks.Skin.allCases.firstIndex(of: look.skin)!, 5)
+            + [.part("clock", "my age")] + trays(Looks.Age.allCases.map(\.rawValue), Looks.Age.allCases.firstIndex(of: look.age)!, 4)
             + [.part("star", "what i wear")] + trays(Looks.Outfit.allCases.map(\.rawValue), Looks.Outfit.allCases.firstIndex(of: look.outfit)!, 4)
             + [.part("moon", "behind everything")] + trays(Looks.Scene.allCases.map(\.rawValue), Looks.Scene.allCases.firstIndex(of: look.scene)!, 4)
         var buttons = [Paper.Button(id: "leave", title: "done", isMain: true)]
         if Mind.Use.allCases.contains(where: { Mind[$0] != Mind() }) || look != Looks(photo: look.photo) { buttons.append(.init(id: "usual-mind", title: "back to normal")) }
         paper.open(.settings, from: paperSpot, [.title("settings")] + looks + [.part("gear", "how i think"), .small("which claude i think with, and how hard. smarter is slower, and uses more of your claude limits."), .part("computer", "when i use your mac")] + keys(.hands)
-            + [.part("bulb", "for everything else")] + keys(.rest), foot: .init(buttons: buttons))
+            + [.part("bulb", "for everything else")] + keys(.rest)
+            + (Updater.isFromGitHub ? [.part("gift", "a newer me"), .choice(["look by yourself", "only when i ask"], Updater.isCurious ? 0 : 1), .small("once a day i ask github if there is one. i never swap myself without your yes.")] : []), foot: .init(buttons: buttons))
         if isNew { say("Settings") }
     }
 
     /// The keys on the page, in the order they're on it.
     private static var choices: [Choice] {
-        Looks.Skin.allCases.map(Choice.skin) + Looks.Outfit.allCases.map(Choice.outfit) + Looks.Scene.allCases.map(Choice.scene)
-            + [Mind.Use.hands, .rest].flatMap { u in Mind.Model.allCases.map { Choice.model(u, $0) } + Mind.Effort.allCases.map { Choice.effort(u, $0) } }
+        Looks.Skin.allCases.map(Choice.skin) + Looks.Age.allCases.map(Choice.age) + Looks.Outfit.allCases.map(Choice.outfit) + Looks.Scene.allCases.map(Choice.scene)
+            + [Mind.Use.hands, .rest].flatMap { u in Mind.Model.allCases.map { Choice.model(u, $0) } + Mind.Effort.allCases.map { Choice.effort(u, $0) } } + (Updater.isFromGitHub ? [.updates(true), .updates(false)] : [])
     }
 
     /// What someone who listens hears for a key.
@@ -38,6 +40,8 @@ extension Host {
         func to(_ u: Mind.Use) -> String { u == .hands ? "Using your Mac: " : "Everything else: " }
         return switch choices[n] {
         case .skin(let s): "Colour: " + s.rawValue
+        case .age(let a): "Age: " + a.rawValue
+        case .updates(let b): b ? "Look for a newer Phota by itself" : "Only look for a newer Phota when I ask"
         case .outfit(let o): "Outfit: " + o.rawValue
         case .scene(let s): "Background: " + s.rawValue
         case .model(let u, let m): to(u) + m.name
@@ -51,6 +55,8 @@ extension Host {
         var looks = Looks.now
         switch Self.choices[n] {
         case .skin(let s): looks.skin = s
+        case .age(let a): looks.age = a
+        case .updates(let b): guard b != Updater.isCurious else { return }; Updater.isCurious = b; return chose()
         case .outfit(let o): looks.outfit = o
         // You pick the photo first. Pressing it again is how you pick another one.
         case .scene(.photo): return Looks.choosePhoto { [weak self] isFine in
@@ -97,7 +103,7 @@ extension Host {
 
 /// One key on the page.
 private enum Choice {
-    case skin(Looks.Skin), outfit(Looks.Outfit), scene(Looks.Scene)
+    case skin(Looks.Skin), age(Looks.Age), updates(Bool), outfit(Looks.Outfit), scene(Looks.Scene)
     case model(Mind.Use, Mind.Model), effort(Mind.Use, Mind.Effort)
 }
 

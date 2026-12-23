@@ -530,7 +530,10 @@ final class Paper {
             if !slips[k].out.isSettled || !slips[k].dip.isSettled { isMoving = true }
             var on: Card.Hit?
             if case .card(k, let h) = hovered { on = h }
+            let old = slips[k].card.high
             if slips[k].card.step(dt, over: on) { isStale = true }
+            // It has more on it than a moment ago, or less.
+            if slips[k].card.high != old { lay() }
             if photos(slips[k].card, dt) { isStale = true }
         }
         let dotted = busy == nil ? 0 : Int((now - busySince) / 0.13)

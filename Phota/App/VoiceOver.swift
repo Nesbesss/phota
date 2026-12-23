@@ -105,6 +105,8 @@ extension Stage {
         if scene == .setup { all += describeSetup() }
         guard scene == .wall else { return all }
         if let i = preview.item {
+            if !preview.isMovie { all.append(Described(id: -7, name: isDeveloped ? "Bigger pixels" : "Make it pixels", role: .button, frame: body) { [unowned self] in pixelate() }) }
+            if isDeveloped { all.append(Described(id: -8, name: studio.saved == nil ? "Keep the pixel art" : "Show it in the Finder", role: .button, frame: label.frame) { [unowned self] in keepPrint() }) }
             all.append(Described(id: i, name: spoken(i), role: .image, frame: preview.frame) { [unowned self] in click(at: CGPoint(x: 2, y: 2)) })
         } else {
             // A screen can hold thousands. The first hundred that are visible are enough to get going; arrow keys reach the rest.
@@ -112,6 +114,7 @@ extension Stage {
             for slot in first..<max(first, min(first + 100, wall.order.count)) {
                 let i = wall.order[slot]
                 guard let frame = wall.frame(of: i) else { continue }
+                if dinner.isOn, case .words(let why, _) = dinnerLine(i) { all.append(Described(id: i, name: spoken(i) + ". " + why + ". Keep it", role: .button, frame: frame) { [unowned self] in spare(i) }); continue }
                 all.append(Described(id: i, name: spoken(i), role: .button, frame: frame) { [unowned self] in open(i) })
             }
         }

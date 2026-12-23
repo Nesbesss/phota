@@ -24,21 +24,24 @@ struct Looks: Equatable {
         var hat: String? { switch self { case .tophat: "tophat"; case .helmet: "helmet"; case .detective: "detective"; case .nightcap: "nightcap"; case .glasses: "spectacles"; default: nil } }
     }
 
+    enum Age: String, CaseIterable { case growing = "as i grow", tadpole, little = "little frog", grown = "grown up" }
+
     enum Scene: String, CaseIterable { case plain, sunset, pond, snow, space, day = "time of day", photo = "a photo" }
 
-    var skin = Skin.green, outfit = Outfit.nothing, scene = Scene.plain
+    var skin = Skin.green, outfit = Outfit.nothing, scene = Scene.plain, age = Age.growing
     /// Goes up with every new photo, so it gets painted again.
     var photo = 0
 
     /// How it looks right now. Whoever draws something compares it with what they drew last.
     static var now: Looks = {
         let s = Kept.store
-        return Looks(skin: s.string(forKey: "look.skin").flatMap(Skin.init) ?? .green, outfit: s.string(forKey: "look.outfit").flatMap(Outfit.init) ?? .nothing, scene: s.string(forKey: "look.scene").flatMap(Scene.init) ?? .plain)
+        return Looks(skin: s.string(forKey: "look.skin").flatMap(Skin.init) ?? .green, outfit: s.string(forKey: "look.outfit").flatMap(Outfit.init) ?? .nothing, scene: s.string(forKey: "look.scene").flatMap(Scene.init) ?? .plain, age: s.string(forKey: "look.age").flatMap(Age.init) ?? .growing)
     }() {
         didSet {
             Kept.store.set(now.skin.rawValue, forKey: "look.skin")
             Kept.store.set(now.outfit.rawValue, forKey: "look.outfit")
             Kept.store.set(now.scene.rawValue, forKey: "look.scene")
+            Kept.store.set(now.age.rawValue, forKey: "look.age")
         }
     }
 

@@ -32,6 +32,12 @@ final class Preview {
     var isMuted = Kept.store.bool(forKey: "muted") { didSet { Kept.store.set(isMuted, forKey: "muted"); movie?.isMuted = isMuted } }
     /// Goes up when another picture opens, so the frames of the last one stop coming.
     private var flipbook = 0
+    /// The same photo, but in pixels, and since when.
+    private var print: (item: Int, texture: MTLTexture)?, printed = 0.0, clock = 0.0
+    var isDeveloping: Bool { clock - printed < 0.5 }
+    /// It falls apart into blocks, and what's left are the pixels. Nil puts the photo back.
+    func develop(_ t: MTLTexture?) { print = item.flatMap { i in t.map { (i, $0) } }; printed = clock; isTurned = true }
+
     /// Something new to show that isn't moving.
     private var isTurned = false
     private var screen = CGSize.zero, scale = 2.0
@@ -115,7 +121,7 @@ final class Preview {
     /// Back to its tile. `tile` is where that is now.
     func close() {
         guard let n = shots.indices.last, item != nil else { return }
-        item = nil
+        item = nil; print = nil
         zoom.goal = 1; panX.goal = 0; panY.goal = 0
         shots[n].isLeaving = true; shots[n].isGoingHome = true
         movie?.stop(); movie = nil; flipbook += 1
@@ -125,7 +131,7 @@ final class Preview {
     }
 
     private func start(_ i: Int, _ playing: Movie? = nil) {
-        item = i
+        item = i; print = nil
         zoom.goal = 1; panX.goal = 0; panY.goal = 0
         movie?.stop(); movie = nil; flipbook += 1
         let source = items()[i]
@@ -238,7 +244,8 @@ final class Preview {
 
     /// `tile` says where a photo's tile is on the wall. Returns true if something changed.
     func step(_ dt: Double, tile: (Int) -> CGRect?) -> Bool {
-        var changed = isTurned
+        clock += dt
+        var changed = isTurned || isDeveloping
         isTurned = false
         guard isBusy else { return changed }
         for n in shots.indices.reversed() {
@@ -287,9 +294,10 @@ final class Preview {
             if let movie = s.movie, let frame = movie.frame, s.age > 0.4 || s.isRunning {
                 photo.turn = movie.turn
                 pen.photo(photo, frame)
-            } else if let t = full.first(where: { $0.item == s.item })?.texture, let since = s.sharpSince, s.age >= since {
+            } else if let p = print, p.item == s.item, clock - printed > 0.3 || calm { pen.photo(photo, p.texture) } else if let t = full.first(where: { $0.item == s.item })?.texture, let since = s.sharpSince, s.age >= since {
                 let step = Int((s.age - since) / 0.05)
                 photo.blocks = step > 5 ? 0 : 48 * exp2(Float(step))
+                if print?.item == s.item { photo.blocks = 48 * exp2(Float(max(0, 5 - Int((clock - printed) / 0.05)))) }
                 pen.photo(photo, t)
             } else {
                 rough(s.item, CGRect(x: x - w / 2, y: y - h / 2, width: w, height: h), Float(min(1, 0.45 + s.age * 2.4)))

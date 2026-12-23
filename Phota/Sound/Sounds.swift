@@ -281,6 +281,18 @@ final class Sounds {
 
     // MARK: Words
 
+    /// The games on the cards. Small sounds, because there are a lot of them.
+    func game(_ b: Console.Beep) {
+        switch b {
+        case .hop: play([Note(from: 330, to: 520, length: 0.05, volume: 0.05, duty: 0.25, tone: 3000)])
+        case .eat: play([Note(from: tone(5), to: tone(5), length: 0.04, volume: 0.05, duty: 0.25, tone: 3600), Note(from: tone(8), to: tone(8), wait: 0.04, length: 0.05, volume: 0.05, duty: 0.25, tone: 3600)])
+        case .hit: play([Note(from: 260, to: 130, length: 0.10, volume: 0.08, tone: 1600), Note(wave: .noise, from: 7000, to: 3000, length: 0.06, volume: 0.07, tone: 1400)])
+        case .win: found()
+        case .lose: play([4, 2, 0].enumerated().map { n, t in Note(from: tone(t), to: tone(t) * 0.96, wait: 0.11 * Float(n), length: 0.13, volume: 0.06, duty: 0.25, tone: 2600, echo: 0.2) })
+        case .tick: play([Note(from: 700, to: 660, length: 0.016, volume: 0.035, duty: 0.25, tone: 3000)])
+        }
+    }
+
     func type() { let t = 900 + 500 * chance(6); play([Note(from: t, to: t * 0.8, length: 0.016, volume: 0.045, tone: 3000), Note(wave: .noise, from: 15000, to: 15000, length: 0.012, volume: 0.06, tone: 3500)]) }
     func erase() { play([Note(from: 520, to: 330, length: 0.03, volume: 0.045, tone: 2000), Note(wave: .noise, from: 9000, to: 9000, length: 0.014, volume: 0.05, tone: 1800)]) }
     func found() { play([0, 3, 5].enumerated().map { n, t in Note(from: tone(t + 2), to: tone(t + 2), wait: 0.05 * Float(n), length: 0.12, volume: 0.045, duty: 0.25, tone: 3600, echo: 0.3) }) }

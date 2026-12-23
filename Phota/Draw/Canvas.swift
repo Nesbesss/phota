@@ -14,6 +14,9 @@ struct Canvas {
         pixels = Array(repeating: .zero, count: width * height)
     }
 
+    /// One that was drawn somewhere else.
+    init(width: Int, height: Int, pixels: [SIMD4<UInt8>]) { self.width = width; self.height = height; originX = 0; originY = 0; self.pixels = pixels }
+
     mutating func clear() { for i in pixels.indices { pixels[i] = .zero } }
 
     /// Colour nil wipes the pixel.
@@ -32,6 +35,9 @@ struct Canvas {
         let px = x + originX, py = y + originY
         if px >= 0, py >= 0, px < width, py < height { pixels[py * width + px] = bytes }
     }
+
+    /// Only its shape is left, in one colour.
+    mutating func whiten(_ color: UInt32) { let c = Color.bytes(Color.p3(color)); for i in pixels.indices where pixels[i].w > 0 { pixels[i] = c } }
 
     /// Puts an edge around everything that's there, so it stands out on any background.
     mutating func addEdge(_ color: UInt32) {

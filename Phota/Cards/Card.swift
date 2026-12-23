@@ -4,9 +4,9 @@ import Foundation
 /// A card the frog made. It knows what's on it, draws itself pixel by pixel in the style of the record player, and what you
 /// can press on it works.
 final class Card {
-    enum Hit: Equatable { case check(Int, Int), button(Int, Int), row(Int, Int), less(Int), more(Int), photo(Int), fold, body }
+    enum Hit: Equatable { case check(Int, Int), button(Int, Int), row(Int, Int), less(Int), more(Int), photo(Int), game(Int), event(Int), calendar, fold, body }
     /// What pressing something comes down to.
-    enum Act: Equatable { case changed, folded, ask(String), open(String), photo, nothing }
+    enum Act: Equatable { case changed, folded, ask(String), open(String), photo, play, join(String), calendar, nothing }
 
     static let unit = 2.0, tallest = 200
     private static let side = 10, gap = 7
@@ -19,11 +19,19 @@ final class Card {
     /// It's on the main menu.
     var isKept = false
     var calm = false
+    /// Someone else made it. And what you've let its buttons do already.
+    var isGift = false, trusted: Set<String> = []
     /// Which photos are on it, and which one you see.
     var photos: [Int] = [], shown = 0
     let slides = Slides()
 
     private(set) var canvas = Canvas(width: 1, height: 1), high = 0
+    /// The game on it, and the picture you see while nobody plays.
+    private(set) var console: Console?, stillGame: Canvas?
+    private var isPeeking = false, day = -1
+    /// Where the game goes, and how big its dots are.
+    private(set) var gameWindow: (x: Int, y: Int, w: Int, h: Int, k: Int)?
+    var onBeep: (Console.Beep) -> Void = { _ in }, onOver: (_ score: Int, _ isBest: Bool) -> Void = { _, _ in }
     /// Where the photos go, in its own pixels.
     private(set) var window: (x: Int, y: Int, w: Int, h: Int)?
     private var zones: [(hit: Hit, x: Int, y: Int, w: Int, h: Int)] = []
@@ -34,6 +42,7 @@ final class Card {
 
     init(_ number: Int, _ spec: CardSpec, data: JSON? = nil, fetched: Date? = nil) {
         self.number = number; self.spec = spec; now = spec; self.data = data; self.fetched = fetched
+        if hasAgenda { Agenda.shared.freshen() }
         fill()
         isLate = countdown.map { $0 <= .now } ?? false
     }
@@ -47,7 +56,10 @@ final class Card {
     var isFolded: Bool { spec.isFolded == true }
     var hasLyrics: Bool { spec.parts.contains { $0.kind == .lyrics } }
     /// It moves along by itself, every few seconds or all the time.
-    var isAlive: Bool { hasLyrics || spec.source?.isLive == true }
+    var isAlive: Bool { hasLyrics || hasAgenda || spec.source?.isLive == true }
+    var hasAgenda: Bool { spec.parts.contains { $0.kind == .agenda } }
+    var gameAt: Int? { spec.parts.firstIndex { $0.kind == .game } }
+    var isPlaying: Bool { console?.isOn == true }
     var hasPhotos: Bool { spec.parts.contains { $0.kind == .photos } }
     var wantsPhotos: String? { spec.parts.first { $0.kind == .photos }?.text }
 
@@ -65,7 +77,7 @@ final class Card {
     func take(_ new: JSON, at time: Date = .now) -> [String] { data = new; fetched = time; return fill() }
 
     /// The frog made a new version of it.
-    func become(_ s: CardSpec, data: JSON?, fetched: Date?) { let was = spec.isFolded; spec = s; spec.isFolded = s.isFolded ?? was; self.data = data; self.fetched = fetched; age = 0; photos = []; shown = 0; fill() }
+    func become(_ s: CardSpec, data: JSON?, fetched: Date?) { let was = spec.isFolded; spec = s; spec.isFolded = s.isFolded ?? was; self.data = data; self.fetched = fetched; age = 0; photos = []; shown = 0; console?.stop(); console = nil; stillGame = nil; fill() }
 
     var isOld: Bool { guard let s = spec.source else { return false }; return fetched.map { $0.timeIntervalSinceNow < -s.minutes * 60 } ?? true }
     private var countdown: Date? { now.parts.first { $0.kind == .countdown }.flatMap { Fill.date($0.to) } }
@@ -90,13 +102,16 @@ final class Card {
             fill(); return .changed
         case .button(let p, let i), .row(let p, let i): let t = now.parts[p].items[i]; return !t.ask.isEmpty ? .ask(t.ask) : !t.open.isEmpty ? .open(t.open) : .nothing
         case .photo: return .photo
+        case .game: return .play
+        case .event(let n): let e = coming(clock).list; return e.indices.contains(n) && !e[n].link.isEmpty ? .join(e[n].link) : .nothing
+        case .calendar: return .calendar
         case .fold: spec.isFolded = !isFolded; fill(); return .folded
         case .body: return .nothing
         }
     }
 
     /// Whether pressing it does something.
-    func isLive(_ hit: Hit) -> Bool { switch hit { case .body: false; case .photo: !photos.isEmpty; default: true } }
+    func isLive(_ hit: Hit) -> Bool { switch hit { case .body: false; case .photo: !photos.isEmpty; case .event(let n): coming(clock).list.indices.contains(n) && !coming(clock).list[n].link.isEmpty; default: true } }
 
     /// The same in words, for someone who listens.
     func name(of hit: Hit) -> String {
@@ -106,6 +121,9 @@ final class Card {
         case .less(let p): return "\(now.parts[p].text), less"
         case .more(let p): return "\(now.parts[p].text), more"
         case .photo(let p): return "Photos: \(now.parts[p].text)"
+        case .game(let p): return isPlaying ? "Playing. Escape stops it" : "Play \(now.parts[p].code.isEmpty ? now.parts[p].text : title)"
+        case .event(let n): let e = coming(clock).list; return e.indices.contains(n) ? "Join \(e[n].title)" : ""
+        case .calendar: return "Let me see your calendar"
         case .fold: return isFolded ? "Unfold \(title)" : "Fold \(title)"
         case .body: return title
         }
@@ -120,6 +138,8 @@ final class Card {
             case .countdown: [p.text, Card.left(until: Fill.date(p.to) ?? .now, from: .now).joined(separator: " ")]
             case .clock: [p.text, time(p.zone, .now)]
             case .lyrics: [verse.song.map { "\($0.title) by \($0.artist)" } ?? "", verse.excuse.isEmpty ? verse.words : verse.excuse]
+            case .agenda: coming(.now).list.map { ($0.isAllDay ? "all day" : Agenda.time($0.start)) + " " + $0.title }
+            case .game: ["A game. " + p.note, p.value.isEmpty ? "" : "Best score \(p.value)"]
             case .checks, .buttons, .divider, .drawing, .photos: []
             }
         }
@@ -143,12 +163,131 @@ final class Card {
             if s != wasSecond { wasSecond = s; isStale = true }
             if !isLate, let c = countdown, c <= clock { isLate = true; if age > 1 { onRing() } }
         }
+        if hasAgenda, day != Agenda.shared.edition &* 1441 &+ Int(clock.timeIntervalSinceReferenceDate / 60) % 1441 {
+            day = Agenda.shared.edition &* 1441 &+ Int(clock.timeIntervalSinceReferenceDate / 60) % 1441
+            Agenda.shared.freshen()
+            fill()
+        }
+        if gameAt != nil, !isFolded { play(dt) }
         if hasLyrics, verse.step(dt, room: inside, size: spec.size, calm: calm, wrap: { lines($0, $1, most: 9) }) { isStale = true }
         if age < 1.6 || struck.map({ age - $0.age < 0.4 }) ?? false { isStale = true }
         guard isStale else { return false }
         isStale = false
         draw()
         return true
+    }
+
+    // MARK: Playing
+
+    private var game: Console.Game? { gameAt.flatMap { n in let p = spec.parts[n]; return (p.code.isEmpty ? Console.code(p.text) : p.code).map { Console.Game(code: $0, w: p.across, h: p.down) } } }
+
+    /// Your keys are for this game now.
+    func startGame() {
+        if console == nil, let game { console = Console(game) }
+        guard let console else { return }
+        console.onBeep = { [weak self] in self?.onBeep($0) }
+        console.onStop = { [weak self] in self?.isStale = true }
+        console.onOver = { [weak self] s in
+            guard let self, let n = self.gameAt else { return }
+            let isBest = s > 0 && s > (Int(self.spec.parts[n].value) ?? 0)
+            if isBest { self.spec.parts[n].value = String(s); self.now.parts[n].value = String(s) }
+            self.onOver(s, isBest)
+        }
+        console.play()
+        fill()
+    }
+    func stopGame() { console?.stop() }
+    /// How the game looks while nobody plays it.
+    func show(still c: Canvas?) { stillGame = c; isStale = true }
+
+    private func play(_ dt: Double) {
+        if let console { let old = console.trouble; if console.step(dt) { isStale = true }; if console.trouble != old { fill() } }
+        // How it looks before you've played it.
+        guard console?.picture == nil, stillGame == nil, !isPeeking, age > 0.2, let game else { return }
+        isPeeking = true
+        Task { [weak self] in let p = await Console.tryOut(game, steps: 1).picture; self?.stillGame = p ?? Canvas(width: game.w, height: game.h); self?.isPeeking = false; self?.isStale = true }
+    }
+
+    // MARK: Your day
+
+    /// What's still to come today, or else tomorrow.
+    private func coming(_ now: Date) -> (list: [Agenda.Event], isTomorrow: Bool, had: Int) {
+        let c = Calendar.current, night = c.startOfDay(for: now).addingTimeInterval(86400), all = Agenda.shared.events
+        let today = all.filter { $0.start < night }, left = today.filter { $0.end > now }, most = spec.size == .small ? 1 : 6
+        if !left.isEmpty { let next = left.filter { !$0.isAllDay }; return (Array((spec.size == .small && !next.isEmpty ? next : left).prefix(most)), false, today.count) }
+        return (Array(all.filter { $0.start >= night }.prefix(spec.size == .small ? 1 : 3)), true, today.count)
+    }
+
+    private func until(_ e: Agenda.Event, _ now: Date) -> String {
+        if e.isAllDay { return "" }
+        if e.isOn(now) { return "until \(Agenda.time(e.end))" }
+        let m = Int((e.start.timeIntervalSince(now) / 60).rounded(.up))
+        return m <= 1 ? "in a minute" : m < 60 ? "in \(m) minutes" : m < 180 ? "in \(m / 60) hour\(m >= 120 ? "s" : "")" + (m % 60 >= 5 ? " \(m % 60)" : "") : ""
+    }
+
+    private func agenda(_ y: inout Int) {
+        let x0 = Card.side, right = wide - Card.side
+        ticks = true
+        guard Agenda.shared.isAllowed == true else {
+            for l in lines(Agenda.shared.isAllowed == nil ? "may i see your calendar? it stays on this mac." : "macos doesn't let me see your calendar.", inside, most: 4) { font.write(l, x0, y, strong, on: &canvas); y += 11 }
+            y += 3
+            let words = Agenda.shared.isAllowed == nil ? "have a look" : "open settings", w = font.width(words) + 13
+            canvas.block(x0..<(x0 + w), y..<(y + 17), hovered == .calendar ? Color.mix(strong, ink, 0.2) : strong)
+            font.write(words, x0 + 7, y + 5, ink, on: &canvas)
+            zones.append((.calendar, x0 - 2, y - 2, w + 4, 21))
+            y += 17
+            return
+        }
+        let (list, isTomorrow, had) = coming(clock)
+        if isTomorrow { for l in lines(had > 0 ? "that was it for today" : list.isEmpty ? "nothing today, and nothing tomorrow" : "nothing today", inside, most: 2) { font.write(l, x0, y, strong, on: &canvas); y += 11 }; if !list.isEmpty { y += 4; font.write("tomorrow", x0, y, soft, on: &canvas); y += 12 } }
+        if spec.size == .small, let e = list.first {
+            big(e.isAllDay ? "today" : Agenda.time(e.start), unit: "", icon: "", note: e.title.lowercased(), &y)
+            let u = isTomorrow ? "" : until(e, clock)
+            if !u.isEmpty { y += 9; font.write(short(u, inside), x0, y, soft, on: &canvas); y += 7 }
+            return
+        }
+        let times = list.map { $0.isAllDay ? "" : Agenda.time($0.start) }, side = (times.map(font.width).max() ?? 0) + 7
+        let first = isTomorrow ? nil : list.firstIndex { !$0.isAllDay }
+        for (n, e) in list.enumerated() {
+            let hit = Hit.event(n), isLink = !e.link.isEmpty, left = n == first ? until(e, clock) : "", words = left.isEmpty && isLink && n == first ? "click to join" : left, high = words.isEmpty ? 13 : 23
+            if isLink, hovered == hit { canvas.block((x0 - 4)..<(right + 4), (y - 3)..<(y + high - 3), dark) }
+            for v in -1..<(high - 5) { for h in 0..<3 { canvas.set(x0 + h, y + v, e.color) } }
+            let c = e.isAllDay ? soft : strong
+            font.write(times[n], x0 + 7, y, c, on: &canvas)
+            let at = e.isAllDay ? x0 + 7 : x0 + 7 + side
+            font.write(short(e.title.lowercased(), right - at - (isLink ? 9 : 0)), at, y, c, on: &canvas)
+            if isLink { for k in 0..<4 { canvas.set(right - 5 + k, y + k, c); canvas.set(right - 5 + k, y + 6 - k, c) }; zones.append((hit, x0 - 4, y - 3, right - x0 + 8, high)) }
+            if !words.isEmpty { font.write(short(words, right - at), at, y + 10, soft, on: &canvas) }
+            y += high
+        }
+        y -= list.isEmpty ? 4 : 6
+    }
+
+    private func screen(_ n: Int, _ p: CardSpec.Part, _ y: inout Int) {
+        let k = max(1, min(inside / p.across, 124 / p.down)), w = p.across * k, h = p.down * k, x = Card.side + (inside - w) / 2, isOn = isPlaying
+        canvas.block((x - 2)..<(x + w + 2), (y - 2)..<(y + h + 2), Color.mix(ink, Style.ink, 0.72))
+        gameWindow = (x, y, w, h, k)
+        let y0 = y
+        if let c = console?.picture ?? stillGame, c.width == p.across, c.height == p.down {
+            for b in 0..<h { for a in 0..<w { let d = c.pixels[b / k * c.width + a / k]; if d.w > 0 { canvas.set(x + a, y + b, bytes: d) } } }
+        }
+        if !isOn {
+            let words = console?.trouble != nil ? "click to try again" : "click to play", long = font.width(words) + 12, left = x + (w - long) / 2, top = y + h - 21 - (hovered == .game(n) ? 1 : 0)
+            canvas.block(left..<(left + long), top..<(top + 15), hovered == .game(n) ? Style.paper : Color.mix(Style.paper, Style.ink, 0.12))
+            font.write(words, left + 6, top + 4, Style.ink, on: &canvas)
+        }
+        zones.append((.game(n), x - 2, y - 2, w + 4, h + 4))
+        y += h + 8
+        let best = p.value.isEmpty ? "" : "best \(p.value)", how = p.note.isEmpty ? (p.code.isEmpty ? Console.about(p.text).words : "arrow keys and space") : p.note
+        // The high score hangs in the corner of the screen, like in an arcade.
+        if !isOn, !best.isEmpty { let long = font.width(best) + 8; canvas.block((x + w - long)..<(x + w), y0..<(y0 + 13), Color.mix(ink, Style.ink, 0.72)); font.write(best, x + w - long + 4, y0 + 3, 0xFFE38A, on: &canvas) }
+        let all = lines(console?.trouble ?? how, inside, most: 2)
+        if isOn {
+            let tail = ["\(console?.score ?? 0)", best].filter { !$0.isEmpty }.joined(separator: " / ")
+            font.write(tail, wide - Card.side - font.width(tail), y, strong, on: &canvas)
+            font.write("esc: stop", Card.side, y, soft, on: &canvas)
+        } else { for (n, l) in all.enumerated() { font.write(l, Card.side, y + n * 11, console?.trouble == nil ? soft : strong, on: &canvas) } }
+        y += 7 + max(0, all.count - 1) * 11
     }
 
     // MARK: Drawing
@@ -181,7 +320,7 @@ final class Card {
 
     /// From top to bottom. Returns how far it got.
     private func walk() -> Int {
-        zones = []; window = nil; moves = false; ticks = false; cut = []
+        zones = []; window = nil; gameWindow = nil; moves = false; ticks = false; cut = []
         var y = 9
         let x0 = Card.side
         if isFolded { return folded() }
@@ -225,6 +364,8 @@ final class Card {
             case .clock: ticks = true; return time(p.zone, clock)
             case .progress, .counter: return p.of.isEmpty || p.of == "100" ? p.value + (p.of.isEmpty ? p.unit : "%") : "\(p.value) / \(p.of)"
             case .checks: return "\(p.items.count(where: \.isDone)) / \(p.items.count)"
+            case .game: return p.value.isEmpty ? "" : "best \(p.value)"
+            case .agenda: ticks = true; let c = coming(clock); return c.isTomorrow ? "all done" : c.list.first { !$0.isAllDay }.map { Agenda.time($0.start) + " " + $0.title.lowercased() } ?? c.list.first?.title.lowercased() ?? ""
             default: continue
             }
         }
@@ -353,6 +494,8 @@ final class Card {
             y += 14
             verse.draw(on: &canvas, x: x0, y: y, room: inside, size: spec.size, strong: strong, soft: soft, dark: dark, ink: ink) { lines($0, $1, most: 3) }
             y += Verse.height(spec.size)
+        case .agenda: agenda(&y)
+        case .game: screen(n, p, &y)
         case .buttons:
             var x = x0
             for (i, t) in p.items.enumerated() {

@@ -5,8 +5,8 @@ import Metal
 /// it has no room of its own: it hops up from below your screen, helps, and dives away again.
 final class Visitor: Host {
     /// Away, waiting for your words, talking, working while you do something else, writing down what you say, using your
-    /// mouse and keyboard, watching you do something, or leaving.
-    enum Mood { case away, here, talk, aside, hear, work, watch, leave }
+    /// mouse and keyboard, watching you do something, asleep in the corner while you focus, or leaving.
+    enum Mood { case away, here, talk, aside, hear, work, watch, nap, leave }
     /// Who your words are for.
     private enum Ear { case app, frog, stage }
 
@@ -75,6 +75,11 @@ final class Visitor: Host {
         paper.onLetter = { [unowned self] in sounds.talk($0) }
         paper.photos = { [unowned stage] in stage.froggy.shelf.photos($0, $1) }
         stage.froggy.shelf.onRing = { [unowned self] in ring($0) }
+        Agenda.shared.onSoon = { [unowned self] e, m in soon(e, m) }
+        focus.onPhase = { [unowned self] in focusChanged($0) }
+        focus.onPulse = { [unowned self] in napIfFree() }
+        frog.onTurn = { [unowned self] in sounds.wakeUp() }
+        frog.onGrown = { [unowned self] age in guard mood == .here || mood == .aside else { return }; sounds.tada(); frog.hop(height: 34); mention(Growth.words(age), for: 5) }
         stage.froggy.jobs.onNews = { [unowned self] in bring() }
         frog.onMove = { [unowned self] in if $0 == .hop { sounds.hop(frog.hopHeight) } else { sounds.frog($0) } }
         frog.onLand = { [unowned self] in if mood != .leave { label.knock(110); if frog.hopHeight > 20 { sounds.land() } } }
@@ -94,8 +99,18 @@ final class Visitor: Host {
     }
     /// The paper needs room above its head. If there isn't enough, it sits a bit lower.
     private var seat: CGPoint {
+        if mood == .nap { return corner }
         let h = home, low = floor - 12 - Double(Label.height) * Style.perch.text
         return mood == .talk ? CGPoint(x: h.x, y: min(low, max(h.y, paper.kind == .talk ? 520 : 700))) : h
+    }
+    /// Where it sleeps: out of your way, on the right. Or wherever you put it to bed.
+    private var bed: CGSize {
+        get { let s = Kept.store.array(forKey: "bed") as? [Double] ?? []; return s.count == 2 ? CGSize(width: s[0], height: s[1]) : CGSize(width: 104, height: 0) }
+        set { Kept.store.set([newValue.width, newValue.height], forKey: "bed") }
+    }
+    private var corner: CGPoint {
+        let low = floor - 12 - Double(Label.height) * Style.perch.text
+        return CGPoint(x: clamp(size.width - bed.width, 60, size.width - 60).rounded(), y: clamp(low - bed.height, 110, low).rounded())
     }
     var paperSpot: CGPoint { CGPoint(x: seat.x, y: seat.y - 104) }
 
@@ -115,7 +130,7 @@ final class Visitor: Host {
         if abs(frog.ground.x - seat.x) > 3 || abs(frog.ground.y - seat.y) > 3 { frog.hop(to: seat, size: Style.perch.frog, height: 50) }
     }
 
-    func go(_ next: Mood) { mood = next; since = 0; leavesAt = .infinity; soon = nil; isStale = true }
+    func go(_ next: Mood) { Console.now?.stop(); mood = next; since = 0; leavesAt = .infinity; soon = nil; isStale = true }
 
     // MARK: Coming and going
 
@@ -124,6 +139,7 @@ final class Visitor: Host {
         guard ear == nil else { return }
         switch mood {
         case .away, .leave: come()
+        case .nap: wakeFrom()
         case .here, .talk: if froggy.isBusy, froggy.host === self { stepAside() } else { leaveTalk() }
         case .aside: comeBack()
         case .work: frog.play(.croak); sounds.croak()
@@ -271,7 +287,7 @@ final class Visitor: Host {
     /// It made something while you were busy with something else, or away. It comes up, and waits a moment.
     func bring() -> Bool {
         guard isStageAsleep() else { return stage.bring() }
-        guard ear == nil, mood == .away, !froggy.isBusy, let line = newsLine else { return false }
+        guard ear == nil, !focus.isOn, mood == .away, !froggy.isBusy, let line = newsLine else { return false }
         stage.sounds.warmUp()
         onShow(false); frog.calm = calm; paper.calm = calm
         arrive(.aside); isReady = false
@@ -282,6 +298,66 @@ final class Visitor: Host {
         return true
     }
 
+    // MARK: Sleeping next to you
+
+    /// While you focus it sleeps in the corner of your screen. In Phota's own window it sleeps there.
+    private func napIfFree() {
+        if mood == .nap, !isStageAsleep() || !focus.isOn { return focus.isOn ? leaveBed() : () }
+        guard mood == .away, focus.phase == .work || focus.phase == .rest, isStageAsleep(), ear == nil else { return }
+        onShow(false); frog.calm = calm; paper.calm = calm
+        arrive(.nap)
+    }
+    private func leaveBed() { go(.here); leave() }
+
+    /// You called it, so it's up for a moment.
+    private func wakeFrom() {
+        app = Look.app
+        onShow(true)
+        frog.play(.wake)
+        go(.here); settle()
+        say("Froggy. Ask me anything")
+    }
+
+    func focusChanged(_ p: Focus.Phase) {
+        guard isStageAsleep(), ear == nil else { stage.focusChanged(p); return }
+        switch p {
+        case .off: if mood == .nap { go(.here); settle(); leavesAt = now + 3 }
+        // First it says good night, and then it goes to its corner.
+        case .work, .rest: if mood == .here { onKeys(false); leavesAt = now + 3.4 } else { napIfFree() }
+        case .done, .ready:
+            stage.sounds.warmUp()
+            if mood == .away || mood == .leave { onShow(false); frog.calm = calm; paper.calm = calm; arrive(.nap) } else if mood != .nap { sounds.ring(); return }
+            sounds.wakeUp(); sounds.ring()
+            frog.play(.wake); if !frog.isAloft { frog.hop(height: 40) }
+            say(focus.line ?? "")
+            // Nobody there? Then it's over.
+            since = 0
+        }
+    }
+
+    /// Something in your calendar starts in a few minutes. A click, and you're in the call.
+    private var joins: String?
+    func soon(_ e: Agenda.Event, _ minutes: Int) {
+        guard isStageAsleep(), ear == nil, mood != .work, mood != .watch else { return stage.soon(e, minutes) }
+        stage.sounds.warmUp()
+        if [.away, .leave, .nap].contains(mood) { if mood == .nap { go(.here); settle() } else { onShow(false); frog.calm = calm; paper.calm = calm; arrive(.here) }; leavesAt = now + 40 }
+        joins = e.link.isEmpty ? nil : e.link
+        sounds.croak(); sounds.news(); frog.play(.croak)
+        let words = "\(e.title.lowercased().prefix(30)) in \(minutes == 1 ? "a minute" : "\(minutes) minutes")"
+        mention(words + (joins == nil ? "" : ". click to join"), for: 38); say(words)
+    }
+
+    // MARK: Things that need Phota's own window
+
+    private func inPhota(_ what: @escaping (Stage) -> Void) { leave(); openPhota(); stage.whenReady { [unowned stage] in what(stage) } }
+    func tidyPhotos() { inPhota { $0.tidyPhotos() } }
+    func showMemory() { inPhota { $0.showMemory() } }
+    func openBooth() { inPhota { $0.openBooth() } }
+    func best(_ i: Int) async -> CGImage? { await stage.picture(i) }
+    /// The window knows how to do this.
+    var onShare: (URL, CGRect) -> Void = { _, _ in }
+    func share(_ file: URL, _ from: CGRect) { onShare(file, from) }
+
     func goodbye(_ words: String) {
         paper.close(); sounds.paper(false)
         onKeys(false)
@@ -290,7 +366,14 @@ final class Visitor: Host {
     }
 
     private func leave() {
-        guard mood != .leave, mood != .away else { return }
+        guard mood != .leave, mood != .away, mood != .nap else { return }
+        // It goes back to bed.
+        if focus.isOn, focus.phase != .done, focus.phase != .ready, isStageAsleep(), !isPhotaInFront() {
+            isGuiding = false
+            if paper.isOpen { paper.close(); sounds.paper(false) }
+            stopLooking(); typed = ""; grip = nil; notice = nil
+            onKeys(false); go(.nap); return settle()
+        }
         isGuiding = false
         if paper.isOpen { paper.close(); sounds.paper(false) }
         stopLooking()
@@ -438,6 +521,7 @@ final class Visitor: Host {
         // The name of what you just showed it. You may have said it out loud, so then you can still change it.
         if isNaming { return typed.isEmpty ? write(Trick.tidy(words)) : learnSeen(words) }
         if trickHint(words) != nil { album = nil; return askFrog(words) }
+        if let c = Command(words), c != .wakeUp || focus.isOn { album = nil; return askFrog(words) }
         let plain = words.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .,!?"))
         if box.isThere, plain != "wat is dit", let wish = Wish(plain) { return tune(wish) }
         if Stage.isForPhotos(plain) { return findPhotos(words) }
@@ -467,7 +551,8 @@ final class Visitor: Host {
     }
 
     /// True if the key meant something.
-    func key(_ code: UInt16, _ text: String) -> Bool {
+    func key(_ code: UInt16, _ text: String, again: Bool = false) -> Bool {
+        if let g = Console.now { _ = g.down(code, text, again: again); return true }
         guard mood == .here || mood == .talk, ear == nil else { return false }
         let isLetter = text.unicodeScalars.first.map { $0.value >= 32 && $0.value != 127 && !(0xF700...0xF8FF).contains($0.value) } ?? false
         if mood == .here, [125, 126].contains(code) { return false }
@@ -791,6 +876,8 @@ final class Visitor: Host {
         if g.isTalk { return letGo() }
         guard g.isMoving else {
             // Just a click.
+            if let link = joins, notice.map({ now < $0.until }) ?? false { joins = nil; leavesAt = now + 1; Task { await follow(link) }; return }
+            if mood == .nap { return pokeNap() }
             if mood == .watch { return stopWatching() }
             if mood == .aside { return comeBack() }
             if isGuiding { return backToPhota() }
@@ -798,7 +885,7 @@ final class Visitor: Host {
             return
         }
         let low = floor - 12 - Double(Label.height) * Style.perch.text
-        spot = CGSize(width: label.goal.x - size.width / 2, height: max(0, low - label.goal.y))
+        if mood == .nap { bed = CGSize(width: size.width - label.goal.x, height: max(0, low - label.goal.y)) } else { spot = CGSize(width: label.goal.x - size.width / 2, height: max(0, low - label.goal.y)) }
         frog.alert.goal = 0
         label.place(seat, size: Style.perch.text, animated: !calm)
         paper.move(to: paperSpot)
@@ -806,8 +893,15 @@ final class Visitor: Host {
         sounds.put()
     }
 
+    /// A click on it while it sleeps, or when it's time for something else.
+    private func pokeNap() {
+        if focus.phase == .work || focus.phase == .rest { onShow(true) }
+        pokeFocus()
+    }
+
     func click(at p: CGPoint) {
         pointer = p
+        quitGame(at: p, onDesk: false)
         switch paper.hit(p) {
         case .button(let id): press(button: id)
         case .thing(let n): openThing(n)
@@ -832,6 +926,8 @@ final class Visitor: Host {
         if mood == .away { return false }
         if mood == .leave, since > 0.7 { hide(); return true }
         if let s = soon, now >= s.at { soon = nil; s.what() }
+        // Well done, but nobody's there to hear it.
+        if mood == .nap, focus.phase == .done || focus.phase == .ready, since > 90 { focus.stop(); go(.here); leave() }
         if now > leavesAt { leavesAt = .infinity; if mood == .aside || mood == .here, typed.isEmpty, ear == nil { leave() } }
         // Hold the frog itself, and it listens too.
         if let g = grip, !g.isMoving, !g.isTalk, now - g.at > 0.35, ear == nil, mood != .watch, frog.contains(g.start) { grip?.isTalk = true; hold() }
@@ -843,11 +939,11 @@ final class Visitor: Host {
         let isOver = pointer.map { frog.contains($0) } ?? false
         frog.alert.goal = grip?.isMoving == true || isOver && mood != .leave ? 1 : 0
         frog.look(at: mood == .work ? reach.target.map { CGPoint(x: $0.midX, y: $0.midY) } ?? pointer : pointer)
-        dress(for: ear != nil ? nil : mood == .work ? (reach.isIdle ? (talk.trick != nil ? .conjuring : .thinking) : reach.job) : mood == .watch ? (along.isPrivate ? .hiding : .watching) : [.talk, .aside].contains(mood) ? workJob() ?? looksFor : nil)
+        dress(for: ear != nil ? nil : mood == .work ? (reach.isIdle ? (talk.trick != nil ? .conjuring : .thinking) : reach.job) : mood == .watch ? (along.isPrivate ? .hiding : .watching) : [.talk, .aside].contains(mood) ? workJob() ?? looksFor : mood == .nap && focus.isNapping && !isOver && !frog.isPlaying(.hop) ? .sleeping : nil)
         frog.isTalking = mood == .talk && paper.isOpen && paper.kind == .talk && !paper.isTold
         let isPlaying = box.isPlaying && ear == nil && mood != .leave
         frog.phones.goal = ear != nil && ear != .stage || isPlaying || frog.isPlaying(.listen) ? 1 : 0
-        frog.groove.goal = isPlaying && !calm && (mood == .here || mood == .aside) && frog.job == nil && !frog.isPlaying(.listen) ? 1 : 0
+        frog.groove.goal = isPlaying && !calm && (mood == .here || mood == .aside || mood == .nap && focus.phase == .rest) && frog.job == nil && !frog.isPlaying(.listen) ? 1 : 0
         if isPlaying { frog.beat += dt * 1.9 }
 
         let wasMoving = label.isMoving
@@ -906,12 +1002,14 @@ final class Visitor: Host {
         case .away, .leave, .work: return label.text
         case .watch: return .show(watchWords)
         case .hear: return .words("got it")
+        case .nap: return .words(focus.line ?? "okay, i'm up")
         case .here: return .words(isPuzzled ? "" : "ask me anything")
         case .talk:
+            if let g = Console.now { return .words(g.isOver ? "again?" : "go go go!") }
             if isNaming { return .words(along.name.isEmpty ? "what shall i call it?" : along.name) }
             if paper.isOpen, paper.kind == .settings { return .words(paper.hasMore ? "scroll for the rest" : "make me yours") }
             if paper.isOpen, paper.kind == .tricks { return .words(tricks.all.isEmpty ? "show me something" : "what shall i do?") }
-            if paper.isOpen, paper.kind != .talk { return .words(paper.kind == .book ? "my notebook" : paper.has("start-watching") ? "i can't wait" : paper.has("allow-watching") ? "just one switch" : paper.has("typing") ? "press ⌘v" : paper.has("microphone") ? "i'm all ears" : "nice to meet you") }
+            if paper.isOpen, paper.kind != .talk { return .words(paper.has("swap-me") ? "do you want it?" : paper.kind == .book ? "my notebook" : paper.has("start-watching") ? "i can't wait" : paper.has("allow-watching") ? "just one switch" : paper.has("typing") ? "press ⌘v" : paper.has("microphone") ? "i'm all ears" : "nice to meet you") }
             return .words(!froggy.requests.isEmpty && isBusy ? "yes or no?" : isBusy ? "esc to stop me" : paper.hasMore ? "scroll to read it all" : "ask me anything")
         case .aside:
             if !isReady, !isBusy, let newsLine { return .words(newsLine) }

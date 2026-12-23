@@ -34,6 +34,10 @@ struct Pose {
     var phones = 0.0, shades = 0.0
     /// Hats come down from above too. And what it holds, a bit to the side or up.
     var hats: [(part: String, down: Double)] = [], holds: [(part: String, x: Int, y: Int)] = []
+    /// Its tail, as long as it has one: how far along it is in its swing, and how wide it swings.
+    var tail = 0.0, wag = 1.0
+    /// It holds something up with both hands.
+    var lifts = false
 }
 
 /// Puts the parts of frog.svg together for a pose.
@@ -43,6 +47,10 @@ struct FrogArt {
     /// The parts of its body in another colour. Hats stay the way they are.
     private var body: [String: [Pixel]] = [:]
     private let usual: (green: UInt32, dark: UInt32, yellow: UInt32, balloon: UInt32)
+    /// How old it looks. And while it grows, you only see its shape.
+    var age = Growth.Age.grown, isFlash = false
+    /// Without legs it lies lower.
+    private var low: Int { age == .tadpole ? 2 : age == .little ? 1 : 0 }
     /// For its arms, when they are drawn somewhere else.
     var skin: UInt32 { green }
 
@@ -80,6 +88,17 @@ struct FrogArt {
         (green, dark, yellow, balloon) = (p.skin, p.dark, p.belly, p.throat)
     }
 
+    /// Behind it, and never still.
+    private func tail(_ p: Pose, _ g: Grid, _ s: inout Canvas) {
+        let long = switch age { case .tadpole: 11; case .legs: 8; case .little: 3; case .grown: 0 }
+        guard long > 0 else { return }
+        for i in 0..<long {
+            let k = Double(i) / Double(max(1, long - 1)), wide = age == .tadpole ? [3, 4, 5, 5, 5, 4, 4, 3, 3, 2, 1][i] : age == .legs ? [3, 3, 4, 3, 3, 2, 2, 1][i] : [2, 2, 1][i]
+            let up = sin(p.tail - k * 2.4) * (0.4 + 2.6 * k) * p.wag - (age == .little ? 0 : 1.5 * k), y = -4 + Int((up + (p.inAir ? 2.5 * k : 0)).rounded()), x = 6 + i + g.shift + g.spread
+            for d in 0..<wide { let at = y - wide / 2 + d; s.set(x, at, age == .tadpole && i > 1 && (d == 0 || d == wide - 1) ? balloon : d == wide - 1 ? dark : green) }
+        }
+    }
+
     /// The pose in whole pixels.
     private struct Grid {
         /// How far the head has moved down and sideways, how far the jaw has dropped, how far the cheeks stick out.
@@ -88,10 +107,10 @@ struct FrogArt {
         let a, b: Double
         let spread: Int
 
-        init(_ p: Pose) {
+        init(_ p: Pose, low: Int = 0) {
             a = (6.5 + 8.5 * p.fat) / pow(p.stretch, 0.6)
             b = (4 + 5.5 * p.fat) * p.stretch
-            head = Int(((1 - p.stretch) * 13 - 6.8 * p.fat).rounded())
+            head = Int(((1 - p.stretch) * 13 - 6.8 * p.fat).rounded()) + low
             shift = Int((p.lean / 5).rounded())
             jaw = Int((p.mouth * 5).rounded())
             puff = Int((p.cheeks * 2).rounded())
@@ -101,19 +120,25 @@ struct FrogArt {
 
     /// The middle of the mouth, in pixels from the ground point.
     func mouth(_ p: Pose) -> CGPoint {
-        let g = Grid(p)
+        let g = Grid(p, low: low)
         return CGPoint(x: Double(g.shift), y: -5.5 + Double(g.head) + Double(g.jaw) / 2)
     }
 
     func draw(_ p: Pose, into s: inout Canvas) {
         s.clear()
-        let g = Grid(p)
+        defer { if isFlash { s.whiten(Style.paper) } }
+        let g = Grid(p, low: low)
         func put(_ id: String, _ dx: Int = 0, _ dy: Int = 0) { for q in part(id) { s.set(q.x + dx, q.y + dy, q.color) } }
 
+        tail(p, g, &s)
         // The belly. Drawn by hand when it's empty, a ball once it has eaten.
         if p.fat > 0.06 {
             s.oval(0, -g.b - 0.4, g.a, g.b, green)
             s.oval(0, -g.b + 0.4, g.a - 1.2, g.b - 1, yellow, below: g.head - 6)
+        } else if age == .tadpole {
+            // Round below, because there's nothing to stand on.
+            let y = -5 + g.head
+            for (n, half) in [7, 6, 4].enumerated() { for x in -half..<half { s.set(x + g.shift, y + n, n == 2 ? dark : abs(Double(x) + 0.5) > Double(half - 1) ? green : yellow) } }
         } else {
             let top = part("belly").map(\.y).min()!
             for k in 0..<max(0, -g.head) { for q in part("belly") where q.y == top { s.set(q.x + g.shift, q.y - 1 - k, q.color) } }
@@ -121,9 +146,14 @@ struct FrogArt {
         }
 
         let legs = p.inAir ? "jump" : "leg"
-        put("\(legs)-left", -g.spread); put("\(legs)-right", g.spread)
-        if p.armLeft { put("arm-left", g.shift - g.spread, g.head) } else { put("hand-left", -g.spread / 2) }
-        if p.armRight { put("arm-right", g.shift + g.spread, g.head) } else { put("hand-right", g.spread / 2) }
+        if age != .tadpole { put("\(legs)-left", -g.spread); put("\(legs)-right", g.spread) }
+        // Arms come last.
+        if age.rawValue >= Growth.Age.little.rawValue {
+            if p.lifts { lift(-1, g, &s); lift(1, g, &s) } else {
+                if p.armLeft { put("arm-left", g.shift - g.spread, g.head) } else { put("hand-left", -g.spread / 2) }
+                if p.armRight { put("arm-right", g.shift + g.spread, g.head) } else { put("hand-right", g.spread / 2) }
+            }
+        }
 
         // The balloon swells between the chin and the ground.
         if p.throat > 0.12 { s.oval(g.shift, -3 + Double(g.head) * 0.6, 1 + 4.4 * p.throat, 0.6 + 2.2 * p.throat, balloon) }
@@ -150,6 +180,12 @@ struct FrogArt {
         if !isAway { drop("shades", p.shades) }
         for h in p.hats { drop(h.part, h.down) }
         for h in p.holds { put(h.part, g.shift + h.x, g.head + h.y) }
+    }
+
+    /// Straight up, with something on its hands.
+    private func lift(_ side: Int, _ g: Grid, _ s: inout Canvas) {
+        for (n, x) in [8, 9, 9, 10, 10, 10, 10, 10, 10, 9].enumerated() { for d in 0..<2 { s.set((side > 0 ? x + d : -x - d - 1 + 0) + g.shift + side * g.spread, -4 - n + g.head, green) } }
+        for x in 8..<12 { s.set((side > 0 ? x : -x - 1) + g.shift + side * g.spread, -14 + g.head, green) }
     }
 
     private func eyes(_ p: Pose, _ g: Grid, _ face: Int, _ s: inout Canvas) {

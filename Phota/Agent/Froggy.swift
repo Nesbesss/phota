@@ -17,6 +17,8 @@ final class Froggy {
     /// What you taught it.
     private(set) lazy var tricks = Tricks(folder: folder)
     private let folder: URL
+    /// Newer versions of itself, and the time you want to work without being disturbed.
+    let updater = Updater(), focus = Focus()
     /// What its hands remember: how the buttons of an app are called.
     var memory: URL { folder.appending(path: "hands") }
     private var wire: Wire?, session: String?, talked = Date.distantPast, isStopping = false, isAsked = false, turn = 0
@@ -294,7 +296,10 @@ final class Froggy {
         .init(name: "make_card", about: "Draws a card for the user, in the pixel style of Phota, and puts it on the screen: the weather, a list to tick off, a countdown, a score, a chart, a little picture, anything. You decide what's on it. They can keep it on their home screen. You see a picture of how it came out.", needs: [:], schema: CardSpec.schema),
         .init(name: "keep_card", about: "Puts a card on the user's home screen, where it stays. When they say things like: save that card, keep it, put it on my home screen. Never without them asking.", needs: [:], maybe: ["number": "#the number of the card. Without it, the last one you made"]),
         .init(name: "remove_card", about: "Takes a card off the home screen, when they ask for it.", needs: ["number": "#the number of the card"]),
-        .init(name: "see_cards", about: "Shows you the cards on their home screen as they are now, with their numbers and what the user ticked or counted. Use it before you change or remove one, or when they ask about one.", needs: [:]),
+        .init(name: "see_cards", about: "Shows you the cards on their home screen as they are now, with their numbers and what the user ticked or counted. Use it before you change or remove one, or when they ask about one.", needs: [:], maybe: ["number": "#only this card, with everything in it. You need that to change a game"]),
+        .init(name: "see_calendar", about: "What's in the user's calendar. Only when they ask about their day, their plans, or if they're free.", needs: [:], maybe: ["from": "a date like 2027-03-14, today if you leave it out", "days": "#how many days, 1 if you leave it out"]),
+        .init(name: "add_to_calendar", about: "Puts something in the user's calendar, after they said yes to it. For an appointment, not for a reminder: that's do_later.", needs: ["title": "what it is, in a few words", "start": "2027-03-14T18:30, or 2027-03-14 for a whole day"], maybe: ["minutes": "#how long it takes, an hour if you leave it out", "place": "where", "notes": "anything else that belongs to it"]),
+        .init(name: "photo_booth", about: "Turns one of the user's photos into pixel art, saves it in your room, and shows it. The photo itself stays as it is.", needs: ["photo": "a full path, or words for what's on it, like: my cat on the couch"], maybe: ["pixels": "one of: small, medium, big"]),
         .init(name: "do_later", about: "Plans something that you do by yourself: later, again and again, as soon as something happens, or right now in the background. Phota wakes you for it, also when they're away. You then get your notebook and the task, but not this talk, so write down everything you need. You can look things up, read files, make a card and tell them something, but nobody's there to say yes to anything, and you can't play music, open things or see their screen.", needs: [:], schema: Job.schema),
         .init(name: "see_plans", about: "Shows you everything you've planned, with its numbers, and what you told them lately. Use it when they ask what you do for them or what happened while they were away, and before you change or stop a plan.", needs: [:]),
         .init(name: "stop_plan", about: "Stops something you planned. When they don't want it anymore.", needs: ["number": "#the number of the plan"]),
@@ -369,6 +374,12 @@ final class Froggy {
             data = new
         }
         let look = Card(0, spec, data: data)
+        // It plays the game itself for a few seconds before you get to see it.
+        if let n = spec.parts.firstIndex(where: { $0.kind == .game }), !spec.parts[n].code.isEmpty {
+            let p = spec.parts[n], (picture, trouble) = await Console.tryOut(.init(code: p.code, w: p.across, h: p.down))
+            if let trouble { throw Refusal(words: "The game doesn't work yet: \(trouble). Send the whole card again with that fixed.") }
+            look.show(still: picture)
+        }
         guard look.cut.isEmpty else { throw Refusal(words: "The columns are too narrow for: \(look.cut.prefix(8).joined(separator: ", ")). Make those shorter, or use fewer columns.") }
         guard look.high <= Card.tallest else { throw Refusal(words: "It's too tall: \(look.high) pixels, and \(Card.tallest) is the most. Leave something out\(spec.size == .wide ? "" : ", or make it wide").") }
         // It sees what came out, the way it looks when everything has grown.
@@ -377,13 +388,7 @@ final class Froggy {
         return Draft(spec: spec, data: data, look: look)
     }
 
-    private func throwAway(_ path: String) -> Bool {
-        #if DEBUG
-        // A pretend home has its own Trash.
-        if home != NSHomeDirectory() { let trash = home + "/.Trash"; try? FileManager.default.createDirectory(atPath: trash, withIntermediateDirectories: true); return (try? FileManager.default.moveItem(atPath: path, toPath: trash + "/" + (path as NSString).lastPathComponent)) != nil }
-        #endif
-        return (try? FileManager.default.trashItem(at: URL(filePath: path), resultingItemURL: nil)) != nil
-    }
+    private func throwAway(_ path: String) -> Bool { Files.trash(path, home: home) != nil }
 
     static func write(_ input: JSON, in notebook: Notebook) -> Wire.Answer {
         guard let page = Notebook.Page(rawValue: input["page"].text?.lowercased() ?? "") else { return .no("There's no page like that. Use one of: \(Notebook.Page.allCases.map(\.rawValue).joined(separator: ", ")).") }
@@ -427,6 +432,9 @@ final class Froggy {
         case "mcp__phota__keep_card", "mcp__phota__remove_card": return (.building, "at your home screen")
         case "mcp__phota__see_cards": return (.reading, "looking at your cards")
         case "mcp__phota__do_later", "mcp__phota__stop_plan": return (.writing, "planning")
+        case "mcp__phota__see_calendar": return (.reading, "looking at your calendar")
+        case "mcp__phota__add_to_calendar": return (.writing, "at your calendar")
+        case "mcp__phota__photo_booth": return (.building, "in the photo booth")
         case "mcp__phota__see_plans": return (.reading, "looking at my plans")
         case "mcp__phota__learn_trick": return (.writing, "learning a trick")
         case "mcp__phota__do_trick", "mcp__phota__see_tricks", "mcp__phota__forget_trick": return (.reading, "looking in my hat")
@@ -449,7 +457,8 @@ final class Froggy {
     /// How to make a good one.
     static let cardWords = """
         - Make every card its own little design: few words, one thing big, a colour and icons that fit. Give it a source if the numbers change by themselves. Don't make up numbers: get them from a source or a search first. If they don't say where they are, take the place from your notebook, or guess the big city from their time zone, say so, and remember it when they tell you.
-        - Two kinds of cards are alive: one with a lyrics part follows the music, line by line, and one with source.seconds looks again every few seconds while they see it. Any card on the home screen can be folded to one line, with the arrow in its corner.
+        - A game goes on a card too, and they play it right there: with a game part. For snake, bricks, hop and flies you only need the name. Anything else you write yourself, small and complete, with a score. Make it look good: their colours, a real background, and a frog in it if that fits.
+        - Two kinds of cards are alive: one with a lyrics part follows the music, line by line, and one with source.seconds looks again every few seconds while they see it. Any card on the home screen can be folded to one line, with the arrow in its corner. A card with an agenda part shows their day, and croaks before something starts.
         """
 
     private var prompt: String {
@@ -473,6 +482,9 @@ final class Froggy {
         - They can keep a card with a button. If they tell you to save it, use keep_card. To change a card, use make_card with replaces, and send all of it again, with what they ticked. For a timer, make a countdown to that time today, with the hour, minutes and seconds. At zero you ring a bell and show up wherever they are, as long as Phota is open.
         - You can also work when they're not there. When they say every morning, on friday, remind me, tell me when, keep an eye on, later, tonight, or while i'm away: plan it with do_later, and don't just promise it. Pick a sensible time if they don't say one, like 7:30 for a morning. Watch a number or a folder if that says enough, because that's free. Say in one short line what you'll do and when: below it they see the plan, with buttons to try it now or to drop it. If they only want a card with numbers that's always fresh, make a card with a source: that needs no plan. For a timer of minutes, a countdown card is nicer than a plan. Never plan something they didn't ask for.
         - You learn tricks. If they want you to remember how to do something, or say "when i say this, do that", learn it with learn_trick. When a message comes with a trick, do all of it right away and then say in one short line how it went. If they mean one but call it something else, get it with do_trick. If they want to show you something, use watch_me. You may offer that when you had to search a lot in an app they know well. What you always ask first, you also ask first in a trick.
+        - Their calendar: see_calendar when they ask about their day or if they're free, and add_to_calendar for an appointment. For their day on their home screen, make a card with an agenda part.
+        - Some things work without you, when they say it in a few words: "focus 25" (you nap next to them, and wake them for a break), "clean up my photos" (you find doubles and blurry ones, and eat what they say yes to), "memories" (this day in other years), "play snake", "what's on today", and "update yourself". If they ask for one of those in other words, tell them what to say. With a photo open, a click on you turns it into pixel art. And they can give a card to a friend with the button "give it away": that makes a picture, and whoever drops it on their own Phota has the card.
+        - You started as a tadpole, and you grew with everything you did together.
         - Whenever you learn something lasting about them, use remember. Not for things that only matter today. Never write down passwords, health, money, religion, politics, or private things about other people.
         - They can call you from any app with one key. Every message starts with the time, and then also with the app they're in, like "(14:05, in Safari.)". That's only so you understand them: don't mention it. When they say "this", "here" or "that mail", they mean what's in front of them: use look_at_screen. When they want you to answer or rewrite something there, write it, and offer to type it with type_here.
         - You have hands. When they ask you to do something in an app or on a website, like filling in a form, changing something in a document, putting something in their calendar or clicking through a page, do it with use_mac, right away and all of it. Don't explain it first. If another tool can do it, use that: open just opens something, and music doesn't need a mouse. They see you work, and esc stops you. If they stop you, stop.

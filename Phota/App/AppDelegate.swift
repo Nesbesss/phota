@@ -114,6 +114,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         status.onKey = { [unowned self] in visitor.keyName = key.choice.name }
         status.lastSaid = { visitor.lastSaid }
         status.onNews = { [unowned self] in if visitor.isPhotaInFront() { view.stage.showNews() } else { visitor.tap() } }
+        status.onUpdate = { [unowned self, unowned visitor] in if visitor.isPhotaInFront() { view.stage.askUpdate() } else { show(); view.stage.whenReady { [unowned self] in view.stage.askUpdate() } } }
+        status.updateName = { [unowned self] in if case .ready(let r) = view.stage.updater.state { r.version } else { nil } }
+        status.onFocus = { [unowned self, unowned visitor] in let host: any Host = visitor.isPhotaInFront() ? view.stage : visitor; if host.focus.isOn { host.endFocus() } else { host.startFocus(25) } }
+        status.focusLine = { [unowned self] in view.stage.focus.isOn ? view.stage.focus.line : nil }
+        view.stage.updater.start()
         view.stage.froggy.jobs.onUnread = { [unowned self] in status.news = $0 }
         status.news = view.stage.froggy.jobs.unread.count
     }
@@ -149,18 +154,18 @@ enum Menus {
         }
         menu("Phota", [
             item("About Phota", #selector(NSApplication.orderFrontStandardAboutPanel(_:))), .separator(),
-            item("Settings…", #selector(StageView.openSettings(_:)), ","), .separator(),
+            item("Check for Updates…", #selector(StageView.checkForUpdates(_:))), item("Settings…", #selector(StageView.openSettings(_:)), ","), .separator(),
             item("Hide Phota", #selector(NSApplication.hide(_:)), "h"), item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]), .separator(),
             item("Quit Phota", #selector(NSApplication.terminate(_:)), "q"),
         ])
-        menu("Photo", [item("Open in Default App", #selector(StageView.openElsewhere(_:)), "o"), item("Show in Finder", #selector(StageView.reveal(_:)), "r"), .separator(), item("Copy", #selector(StageView.copy(_:)), "c")])
+        menu("Photo", [item("Open in Default App", #selector(StageView.openElsewhere(_:)), "o"), item("Show in Finder", #selector(StageView.reveal(_:)), "r"), .separator(), item("Make It Pixels", #selector(StageView.makePixels(_:)), "e"), item("Copy", #selector(StageView.copy(_:)), "c"), .separator(), item("This Day, Back Then", #selector(StageView.memories(_:))), item("Clean Up My Photos", #selector(StageView.cleanUp(_:)))])
         menu("View", [
             item("Bigger", #selector(StageView.bigger(_:)), "+"), item("Smaller", #selector(StageView.smaller(_:)), "-"), item("Show Everything", #selector(StageView.showEverything(_:)), "0"), .separator(),
             item("Put Everything Back", #selector(StageView.putBack(_:)), "0", [.command, .option]), .separator(),
             item("Sound Effects", #selector(StageView.toggleSound(_:)), "s", [.command, .option]), .separator(),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
         ])
-        menu("Froggy", [item("Notebook", #selector(StageView.openNotebook(_:)), "n"), item("Tricks", #selector(StageView.openTricks(_:)), "t"), item("Watch Me", #selector(StageView.watchMe(_:)), "t", [.command, .shift]), .separator(), item("Set Up Froggy", #selector(StageView.setUp(_:))), .separator(), item("New Conversation", #selector(StageView.newTalk(_:)), "n", [.command, .shift]), .separator(), item("Paste", #selector(StageView.paste(_:)), "v")])
+        menu("Froggy", [item("Notebook", #selector(StageView.openNotebook(_:)), "n"), item("Tricks", #selector(StageView.openTricks(_:)), "t"), item("Watch Me", #selector(StageView.watchMe(_:)), "t", [.command, .shift]), item("Focus for 25 Minutes", #selector(StageView.focusNow(_:)), "f", [.command, .shift]), .separator(), item("Set Up Froggy", #selector(StageView.setUp(_:))), .separator(), item("New Conversation", #selector(StageView.newTalk(_:)), "n", [.command, .shift]), .separator(), item("Paste", #selector(StageView.paste(_:)), "v")])
         // Arrow keys, the way a menu wants them.
         let left = String(UnicodeScalar(NSLeftArrowFunctionKey)!), right = String(UnicodeScalar(NSRightArrowFunctionKey)!), up = String(UnicodeScalar(NSUpArrowFunctionKey)!), down = String(UnicodeScalar(NSDownArrowFunctionKey)!)
         menu("Music", [

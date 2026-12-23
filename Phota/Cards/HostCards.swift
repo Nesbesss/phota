@@ -58,7 +58,7 @@ extension Host {
     @discardableResult
     func keep(_ c: Card) -> Bool {
         guard shelf.keep(c) else { frog.play(.no); mention("the home screen is full", for: 4); return false }
-        sounds.keep()
+        sounds.keep(); Growth.did(.kept)
         say("\(c.title) is on your home screen")
         hasKept(c)
         return true
@@ -71,7 +71,7 @@ extension Host {
         if let t = (talk.learned ?? talk.offered).flatMap(tricks.trick) { return offer(t) }
         if talk.shows != nil { return paper.foot = .init(buttons: [.init(id: "teach", title: "watch me", isMain: true), .init(id: "leave", title: "not now")]) }
         guard let c = talk.card else { return }
-        if !c.isKept { paper.foot = .init(buttons: [.init(id: "keep-card", title: "keep it", isMain: true)]) }
+        if !c.isKept { paper.foot = .init(buttons: [.init(id: "keep-card", title: "keep it", isMain: true), .init(id: "give-card", title: "give it away")]) }
     }
 
     /// A card you kept, up close. Tell the frog what should be different.
@@ -81,8 +81,12 @@ extension Host {
         paper.open(.talk, from: paperSpot)
         paper.put(c, from: p)
         talk.card = c; talk.about = c; talk.reply = ""
-        paper.foot = .init(buttons: (c.canRenew ? [.init(id: "renew-card", title: "update it")] : []) + [.init(id: "take-off", title: "take it off"), .init(id: "leave", title: "close")])
+        offerKept(c)
         say(c.spoken)
+    }
+
+    func offerKept(_ c: Card) {
+        paper.foot = .init(buttons: (c.canRenew ? [.init(id: "renew-card", title: "update it")] : []) + [.init(id: "give-card", title: "give it away"), .init(id: "take-off", title: "take it off"), .init(id: "leave", title: "close")])
     }
 
     func renew(_ c: Card) {
@@ -115,8 +119,14 @@ extension Host {
             say(c.name(of: hit))
             // Everything's done! That's worth a jump.
             if !wasDone, c.isAllDone { frog.play(.wake); frog.hop(height: 34); sounds.found() }
-        case .ask(let words): sounds.button(); talk.about = c; askFrog(words)
-        case .open(let what): sounds.button(); Task { await follow(what) }
+        case .ask(let words): guard mayGift(c, words, isLink: false) else { return }; sounds.button(); talk.about = c; askFrog(words)
+        case .open(let what): guard mayGift(c, what, isLink: true) else { return }; sounds.button(); Task { await follow(what) }
+        case .play: play(c)
+        case .join(let link): sounds.button(); Task { await follow(link) }
+        case .calendar:
+            sounds.button()
+            guard Agenda.shared.isAllowed == nil else { settings("Privacy_Calendars"); return }
+            Task { if await Agenda.shared.ask() { sounds.found() } else { frog.play(.no) } }
         case .photo: if !c.photos.isEmpty { openPhotos(c.photos, called: c.wantsPhotos ?? c.title) }
         case .folded:
             sounds.count(c.isFolded ? 0 : 5)
@@ -137,7 +147,7 @@ extension Host {
 
 extension Card {
     /// Things you fill in yourself don't get old.
-    var canRenew: Bool { spec.source != nil || !spec.parts.contains { [.checks, .counter, .countdown, .clock, .photos, .drawing, .lyrics].contains($0.kind) } }
+    var canRenew: Bool { spec.source != nil || !spec.parts.contains { [.checks, .counter, .countdown, .clock, .photos, .drawing, .lyrics, .agenda, .game].contains($0.kind) } }
     var isAllDone: Bool {
         let boxes = spec.parts.filter { $0.kind == .checks }.flatMap(\.items), counters = spec.parts.filter { $0.kind == .counter && (Double($0.of) ?? 0) > 0 }
         return !(boxes.isEmpty && counters.isEmpty) && boxes.allSatisfy(\.isDone) && counters.allSatisfy { (Double($0.value) ?? 0) >= Double($0.of)! }

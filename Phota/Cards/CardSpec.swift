@@ -4,12 +4,14 @@ import Foundation
 /// it's about.
 nonisolated struct CardSpec: Equatable, Sendable {
     enum Size: String, CaseIterable, Sendable { case small, medium, wide }
-    enum Kind: String, CaseIterable, Sendable { case big, text, rows, checks, columns, bars, line, progress, counter, countdown, clock, drawing, photos, lyrics, buttons, divider }
+    enum Kind: String, CaseIterable, Sendable { case big, text, rows, checks, columns, bars, line, progress, counter, countdown, clock, drawing, photos, lyrics, agenda, game, buttons, divider }
     /// One line, one column, one box to tick, or one button.
     struct Item: Equatable, Sendable { var text = "", value = "", note = "", icon = "", ask = "", open = "", isDone = false }
     struct Part: Equatable, Sendable {
         var kind: Kind, text = "", note = "", icon = "", unit = "", value = "", of = "", to = "", zone = ""
         var step = 1.0, items: [Item] = [], values: [String] = [], labels: [String] = [], rows: [String] = []
+        /// A game the frog wrote, and how many dots its screen has.
+        var code = "", across = 66, down = 48
     }
     /// Where the numbers come from, and after how many minutes it looks again. A live one looks every few seconds, but only while
     /// you can see it.
@@ -70,6 +72,7 @@ nonisolated struct CardSpec: Equatable, Sendable {
             part.step = max(0.01, p["step"].number ?? 1)
             part.values = p["values"].list.map(text); part.labels = p["labels"].list.map(text)
             part.rows = p["rows"].list.compactMap(\.text)
+            part.code = (p["code"].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             part.items = p["items"].list.map { i in
                 if let t = i.text { return Item(text: t) }
                 return Item(text: text(i["text"]), value: text(i["value"]), note: text(i["note"]), icon: icon(i["icon"], place), ask: text(i["ask"]), open: text(i["open"]), isDone: i["done"].isTrue)
@@ -98,6 +101,15 @@ nonisolated struct CardSpec: Equatable, Sendable {
                 if part.rows.isEmpty || part.rows.count > 40 || part.rows.contains(where: { $0.count > 64 }) { wrong.append("\(place): a drawing is a list of at most 40 rows of at most 64 letters") } else { wrong += CardSpec.paint(part.rows, place); part.rows = CardSpec.square(part.rows) }
             case .photos: if part.text.isEmpty { wrong.append("\(place): photos needs text, what should be on them") }
             case .lyrics: if parts.contains(where: { $0.kind == .lyrics }) { wrong.append("\(place): one lyrics is enough") }
+            case .agenda: if parts.contains(where: { $0.kind == .agenda }) { wrong.append("\(place): one agenda is enough") }
+            case .game:
+                if parts.contains(where: { $0.kind == .game }) { wrong.append("\(place): one game is enough") }
+                if part.code.isEmpty { part.text = part.text.lowercased(); if !Console.ready.contains(part.text) { wrong.append("\(place): a game needs code. Or text is the name of a ready one: \(Console.ready.joined(separator: ", "))") } }
+                if part.code.count > 30_000 { wrong.append("\(place): that's a lot of code. At most 30000 letters") }
+                if let s = p["screen"].text {
+                    let n = s.lowercased().split(separator: "x").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }, room = size == .small ? 80 : size == .medium ? 132 : 216
+                    if n.count == 2, (24...room).contains(n[0]), (24...120).contains(n[1]) { (part.across, part.down) = (n[0], n[1]) } else { wrong.append("\(place): screen is like 66x48. On a \(size) card at most \(room)x120") }
+                }
             case .divider: break
             }
             parts.append(part)
@@ -138,10 +150,17 @@ nonisolated struct CardSpec: Equatable, Sendable {
             ("folded", isFolded == true ? .bool(true) : .null), ("source", source.map { ["url": .text($0.url), $0.isLive ? "seconds" : "minutes": .number($0.isLive ? ($0.minutes * 60).rounded() : $0.minutes)] } ?? .null), ("art", .object(art.mapValues(list))),
             ("parts", .list(parts.map { p in
                 tidy([("type", .text(p.kind.rawValue)), ("text", .text(p.text)), ("note", .text(p.note)), ("icon", .text(p.icon)), ("unit", .text(p.unit)), ("value", .text(p.value)), ("of", .text(p.of)), ("to", .text(p.to)), ("zone", .text(p.zone)),
-                      ("step", p.kind == .counter && p.step != 1 ? .number(p.step) : .null), ("values", list(p.values)), ("labels", list(p.labels)), ("rows", list(p.rows)),
+                      ("step", p.kind == .counter && p.step != 1 ? .number(p.step) : .null), ("values", list(p.values)), ("labels", list(p.labels)), ("rows", list(p.rows)), ("code", .text(p.code)), ("screen", p.kind == .game && !p.code.isEmpty ? .text("\(p.across)x\(p.down)") : .null),
                       ("items", .list(p.items.map { i in tidy([("text", .text(i.text)), ("value", .text(i.value)), ("note", .text(i.note)), ("icon", .text(i.icon)), ("ask", .text(i.ask)), ("open", .text(i.open)), ("done", p.kind == .checks ? .bool(i.isDone) : .null)]) }))])
             })),
         ])
+    }
+
+    /// Without the code of a game, for when that doesn't matter.
+    var brief: JSON {
+        var s = self
+        for n in s.parts.indices where s.parts[n].code.count > 40 { s.parts[n].code = "(\(s.parts[n].code.count) letters. See_cards with the number of this card shows them)" }
+        return s.json
     }
 
     // MARK: What the frog may write
@@ -172,6 +191,8 @@ nonisolated struct CardSpec: Equatable, Sendable {
                         drawing: a picture you paint yourself, rows of letters. \
                         photos: the user's own photos of something, text says of what. \
                         lyrics: the words of the song that's playing now, live and in time with the music. Phota finds them by itself, for every song. It needs nothing else, and it shows how far the song is. Best on a wide card, with nothing below it. \
+                        agenda: the user's own calendar for today, always up to date. Phota reads it by itself, and croaks a few minutes before something starts. It needs nothing else. \
+                        game: a little game they play right on the card, with the arrow keys and space. Either a ready one, with only its name in text: snake, bricks, hop (a frog between reeds) or flies (catch them with your tongue), or one you write yourself in code. Below it stands how to play, in note. \
                         buttons: items with a text and ask (they say that to you) or open (a link, a path or an app). \
                         divider: a dotted line.
                         """],
@@ -181,6 +202,13 @@ nonisolated struct CardSpec: Equatable, Sendable {
                     "step": ["type": "number"], "to": ["type": "string", "description": "a date, like 2027-03-14 or 2027-03-14T18:30"], "zone": ["type": "string", "description": "like Europe/Lisbon"],
                     "values": ["type": "array", "items": ["type": ["number", "string"]]], "labels": ["type": "array", "items": ["type": "string"]],
                     "rows": ["type": "array", "items": ["type": "string"], "description": .text("the rows of a drawing, at most 40 rows of 64 letters. Every letter is a pixel: . is nothing, \(Icons.paintNames)")],
+                    "code": ["type": "string", "description": """
+                        Only for a game: JavaScript, with a function step(t) that's called 30 times a second, and maybe a function start() for every new game. Keep your own variables outside of them. In step you move everything and draw the whole screen again. There's nothing around it: no page, no internet, no files, no pictures. What you have: \
+                        W and H (the size of the screen), cls(c), px(x,y,c), rect(x,y,w,h,c), line(x0,y0,x1,y1,c), circle(x,y,r,c), draw(rows,x,y,back) with rows of letters like a drawing, text(s,x,y,c) in letters 7 dots high, middle(s,y,c), width(s), get(x,y), \
+                        held(k) and hit(k) for left, right, up, down, a (space or a click) and b (x), where hit is only the moment they press it, rnd(n) for 0 to n-1, rnd(a,b), pick(list), beep(s) for hop, eat, hit, win, lose or tick, score(n) to set it and score() to read it, and over(words) when it's lost or won. After that Phota shows the score and starts again by itself. Colors are the letters of a drawing. \
+                        Make it easy to begin and fair, with big shapes and few words, wait for a key before anything dangerous happens, and get harder slowly. The score is shown below the screen, so don't draw it.
+                        """],
+                    "screen": ["type": "string", "description": "for a game you write: how many dots across and down, like 66x48. That's what fits best on a medium card, and 108x60 or 72x40 on a wide one"],
                     "items": ["type": "array", "items": ["type": "object", "properties": ["text": ["type": "string"], "value": ["type": ["number", "string"]], "note": ["type": "string"], "icon": ["type": "string"], "done": ["type": "boolean"], "ask": ["type": "string"], "open": ["type": "string"]]]],
                 ],
             ]],

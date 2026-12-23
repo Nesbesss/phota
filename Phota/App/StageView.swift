@@ -26,6 +26,7 @@ final class StageView: PixelView, NSDraggingSource, NSMenuItemValidation {
         wantsLayer = true
         layerContentsRedrawPolicy = .duringViewResize
         stage.say = { [unowned self] in announce($0) }
+        stage.onShare = { [unowned self] file, r in NSSharingServicePicker(items: [file]).show(relativeTo: r, of: self, preferredEdge: .minY) }
         registerForDraggedTypes([.fileURL])
     }
 
@@ -170,6 +171,11 @@ final class StageView: PixelView, NSDraggingSource, NSMenuItemValidation {
 
     @objc func openNotebook(_ sender: Any?) { touch(); stage.showBook() }
     @objc func openTricks(_ sender: Any?) { touch(); stage.showTricks() }
+    @objc func checkForUpdates(_ sender: Any?) { touch(); stage.askUpdate() }
+    @objc func focusNow(_ sender: Any?) { touch(); if stage.focus.isOn { stage.endFocus() } else { stage.startFocus(25) } }
+    @objc func cleanUp(_ sender: Any?) { touch(); stage.tidyPhotos() }
+    @objc func memories(_ sender: Any?) { touch(); stage.showMemory() }
+    @objc func makePixels(_ sender: Any?) { touch(); stage.pixelate() }
     @objc func openSettings(_ sender: Any?) { touch(); stage.showSettings() }
     @objc func watchMe(_ sender: Any?) { touch(); stage.teach("") }
     @objc func setUp(_ sender: Any?) { touch(); stage.startSetup() }
@@ -183,12 +189,14 @@ final class StageView: PixelView, NSDraggingSource, NSMenuItemValidation {
     override func keyDown(with event: NSEvent) {
         touch()
         if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) { return super.keyDown(with: event) }
-        if stage.key(event.keyCode, event.characters ?? "", shift: event.modifierFlags.contains(.shift)) {
+        if stage.key(event.keyCode, event.characters ?? "", shift: event.modifierFlags.contains(.shift), again: event.isARepeat) {
             if stage.pointer == nil { NSCursor.setHiddenUntilMouseMoves(true) }
             return
         }
         if event.keyCode == 53, let window, window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) }
     }
+
+    override func keyUp(with event: NSEvent) { stage.keyUp(event.keyCode, event.characters ?? "") }
 
     @objc func bigger(_ sender: Any?) { stage.bigger(1.5) }
     @objc func smaller(_ sender: Any?) { stage.bigger(1 / 1.5) }
@@ -204,7 +212,7 @@ final class StageView: PixelView, NSDraggingSource, NSMenuItemValidation {
     @objc func findSong(_ sender: Any?) { touch(); stage.ask("play ") }
     @objc func openElsewhere(_ sender: Any?) { if let path = stage.current?.path { NSWorkspace.shared.open(URL(filePath: path)) } }
     @objc func copy(_ sender: Any?) {
-        guard let path = stage.current?.path else { return }
+        guard let path = stage.printFile() ?? stage.current?.path else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.writeObjects([NSURL(fileURLWithPath: path)])
     }
@@ -213,6 +221,9 @@ final class StageView: PixelView, NSDraggingSource, NSMenuItemValidation {
         switch item.action {
         case #selector(reveal(_:)), #selector(openElsewhere(_:)), #selector(copy(_:)): stage.current?.path != nil
         case #selector(openNotebook(_:)), #selector(openTricks(_:)), #selector(openSettings(_:)), #selector(watchMe(_:)), #selector(paste(_:)): [.menu, .songs, .talk, .wall].contains(stage.scene) && stage.preview.item == nil
+        case #selector(checkForUpdates(_:)), #selector(cleanUp(_:)), #selector(memories(_:)): [.menu, .songs, .talk, .wall].contains(stage.scene)
+        case #selector(focusNow(_:)): { item.title = stage.focus.isOn ? "Stop Focusing" : "Focus for 25 Minutes"; return [.menu, .songs, .talk, .wall].contains(stage.scene) }()
+        case #selector(makePixels(_:)): stage.preview.item != nil && !stage.preview.isMovie
         case #selector(newTalk(_:)): stage.froggy.notebook.hasYes
         case #selector(setUp(_:)): [.menu, .songs, .talk, .wall, .home, .nothing].contains(stage.scene)
         case #selector(putBack(_:)): stage.scene == .menu && stage.desk.isChanged

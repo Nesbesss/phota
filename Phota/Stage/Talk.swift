@@ -13,6 +13,8 @@ final class Talk {
     var trick: Trick?, learned: Int?, offered: Int?, bow = -9.0
     /// What you're going to show it, and the trick you just crossed out.
     var shows: String?, forgot: Trick?
+    /// What a button on a card from someone else wants, until you say it's fine.
+    var wants: (card: Card, words: String, isLink: Bool)?
     /// You're about to erase the whole notebook.
     var isBurning = false
     /// It was done while you were choosing something in the settings, so its answer waits below them.
@@ -21,7 +23,7 @@ final class Talk {
     var dressed = 0.0
 
     /// You're going on with something else, so the buttons of what it just made don't count anymore.
-    func moveOn() { job = nil; learned = nil; offered = nil; shows = nil; news = ""; isBelow = false }
+    func moveOn() { wants = nil; job = nil; learned = nil; offered = nil; shows = nil; news = ""; isBelow = false }
 }
 
 /// A place where the frog talks to you: Phota's own window, or right on top of the app you're in. It's the same frog, and
@@ -86,6 +88,14 @@ protocol Host: AnyObject {
     /// You clicked a line, or a key, on a page of the first time.
     func pressSetup(row id: Int)
     func pressSetup(cap n: Int)
+    /// A file for someone else, by whatever way you like. The rectangle is the button you pressed.
+    func share(_ file: URL, _ from: CGRect)
+    /// Things that need the wall, or what's on the main menu.
+    func tidyPhotos()
+    func showMemory()
+    func openBooth()
+    /// One of your photos, big enough to do something with.
+    func best(_ i: Int) async -> CGImage?
 }
 
 extension Host {
@@ -138,6 +148,7 @@ extension Host {
         stopLooking()
         typed = ""
         if trick == nil, more == nil, Mind.isPage(words) { return showSettings() }
+        if trick == nil, more == nil, obey(words) { return }
         guard froggy.notebook.hasYes else { talk.waiting = words; return showTerms() }
         // The card is right here, so there's nothing to think about.
         if Self.isKeep(words), let c = talk.card ?? shelf.loose, !c.isKept, keep(c) { return }
@@ -154,6 +165,7 @@ extension Host {
         frog.hop(height: 12)
         talk.reply = ""; talk.question = words; talk.work = nil
         talk.trick = trick
+        Growth.did(.asked)
         froggy.ask(more ?? words, with: talk.fed, from: whereYouAre, about: talk.about, after: talk.news, doing: trick)
         talk.fed = []; talk.about = nil; talk.card = nil; talk.isHome = false; talk.moveOn()
     }
@@ -293,7 +305,7 @@ extension Host {
     // MARK: Buttons
 
     func press(button id: String) {
-        if press(plan: id) || press(trick: id) { return }
+        if press(plan: id) || press(trick: id) || press(new: id) { return }
         switch id {
         case "yes": decide(true)
         case "no": decide(false)
@@ -378,6 +390,8 @@ extension Host {
     /// You drop files on it, or paste them. It eats them, and wants to know what to do.
     func feed(_ paths: [String]) {
         guard !paths.isEmpty, canEat else { return }
+        // A present from someone else.
+        if paths.count == 1, let card = Swap.words(in: paths[0]) { return receive(card) }
         guard froggy.notebook.hasYes else { return showTerms() }
         enterTalk()
         paper.open(.talk, from: paperSpot)
@@ -457,7 +471,10 @@ extension Host {
         case "make_card": return await makeCard(input)
         case "keep_card": return keepCard(input)
         case "remove_card": return removeCard(input)
-        case "see_cards": return shelf.told()
+        case "see_cards": return shelf.told(input["number"].number.map { Int($0) })
+        case "see_calendar": return await seeCalendar(input)
+        case "add_to_calendar": return await addToCalendar(input)
+        case "photo_booth": return await developPhoto(input)
         case "do_later": return await doLater(input)
         case "learn_trick": return await learnTrick(input)
         case "do_trick": return doTrick(input)

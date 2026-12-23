@@ -130,6 +130,20 @@ nonisolated struct Files: Sendable {
         return clean.isEmpty ? "There are no words in it." : clean.count > letters ? clean.prefix(letters) + "\n(there's more)" : clean
     }
 
+    /// Into the Trash. Where it ended up, or nil if it didn't work.
+    static func trash(_ path: String, home: String) -> URL? {
+        #if DEBUG
+        // A pretend home has its own Trash.
+        if home != NSHomeDirectory() {
+            let trash = home + "/.Trash", to = trash + "/" + UUID().uuidString.prefix(4) + " " + (path as NSString).lastPathComponent
+            try? FileManager.default.createDirectory(atPath: trash, withIntermediateDirectories: true)
+            return (try? FileManager.default.moveItem(atPath: path, toPath: to)) == nil ? nil : URL(filePath: to)
+        }
+        #endif
+        var to: NSURL?
+        return (try? FileManager.default.trashItem(at: URL(filePath: path), resultingItemURL: &to)) == nil ? nil : to as URL?
+    }
+
     static func size(_ n: Int) -> String { n < 1000 ? "\(n) b" : n < 1_000_000 ? "\(n / 1000) kb" : n < 1_000_000_000 ? "\(n / 1_000_000) mb" : String(format: "%.1f gb", Double(n) / 1e9) }
     static func day(_ d: Date) -> String { d.formatted(.iso8601.year().month().day()) }
 }

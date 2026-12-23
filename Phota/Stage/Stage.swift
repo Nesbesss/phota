@@ -33,10 +33,12 @@ final class Stage {
     private struct Look { var aspect: Float = 1, average: UInt32 = 0, ink = 0 }
     private var looks: [Look] = []
     private(set) var pointer: CGPoint?
-    private var everything: [Int] = []
+    private(set) var everything: [Int] = []
+    /// What it holds up, what it turned into pixels, and what it wants to eat.
+    let memories = Memories(), studio = Studio(), dinner = Dinner()
     /// What's on the wall when you're not asking for anything. If you asked on the main menu, that's nothing.
-    private enum Base { case everything, album(name: String, list: [Int]), nothing }
-    private var base = Base.everything
+    enum Base { case everything, album(name: String, list: [Int]), nothing }
+    var base = Base.everything
     var typed = "", asking: Task<Void, Never>?
     private var answers: Int?, search: Search?
     /// What the main menu shows, and how often Phota was opened before.
@@ -94,6 +96,7 @@ final class Stage {
     init(renderer: Renderer, frog svg: Data, quietly: Bool = false) {
         self.renderer = renderer
         pictures = Pictures(device: renderer.device, photos: library.photos, brain: brain)
+        Growth.begin(isKnown: Saved.isThere || Kept.store.bool(forKey: "met"))
         frog = Frog(art: FrogArt(svg: svg))
         preview = Preview(renderer: renderer, photos: library.photos)
         reel = Reel(device: renderer.device, photos: library.photos)
@@ -122,6 +125,7 @@ final class Stage {
         trance.name = { Theme.all[$0].name }
         trance.tile = { [unowned self] in wall.frame(of: $0) }
         trance.picture = { [unowned self] in wall.hasPicture($0) ? (looks[$0].aspect, looks[$0].average) : nil }
+        if let new = Updater.arrived() { whenReady(in: 1.5) { [unowned self] in frog.play(.wake); sounds.tada(); mention("ta-da! i'm \(new.version) now", for: 8) } }
         Task { [brain] in themes = await Themes(brain) }
         setUpMusic()
         setUpFroggy()
@@ -191,7 +195,12 @@ final class Stage {
         label.place(CGPoint(x: spot.x, y: calm ? spot.y : size.height + 40), size: textSize, animated: false)
     }
 
-    func go(_ next: Scene) { scene = next; since = 0; if next != .menu { froggy.shelf.close() } }
+    func go(_ next: Scene) {
+        scene = next; since = 0
+        Console.now?.stop()
+        if next != .menu { froggy.shelf.close() }
+        if ![.wall, .talk].contains(next) { dinner.isOn = false; dinner.isAsking = false }
+    }
 
     // MARK: The story
 
@@ -302,6 +311,7 @@ final class Stage {
             roam()
             // Now that nothing moves anymore, see what's new.
             if since > 1.5, !hasLooked { lookAgain() }
+            offerMemory()
 
         case .leave:
             if passed(0.6, dt) { frog.stop(.inhale); frog.play(.gulp); sounds.gulp() }
@@ -373,7 +383,7 @@ final class Stage {
         hurry((-5...5).flatMap { r in (-5...5).map { slot + r * columns + $0 } }.filter(wall.order.indices.contains).map { wall.order[$0] })
     }
 
-    private func hurry(_ list: [Int]) {
+    func hurry(_ list: [Int]) {
         pictures.fetch(list.filter { !wall.hasPicture($0) && hurried.insert($0).inserted }.map { .init(item: $0, source: library.items[$0]) })
     }
 
@@ -425,6 +435,7 @@ final class Stage {
         isRestored = true
         await fetchEverything()
         await getReady()
+        await findMemory()
     }
 
     /// Looks for new photos, without making a show of it.
@@ -462,6 +473,7 @@ final class Stage {
             Saved(items: order.map { items[$0] }.filter { $0.path != nil }, picked: picked, turn: turn).write()
             return picked
         }.value
+        if !memories.isUp { await findMemory() }
         guard isFirst else { return }
         picked = next
         hurry(Menu.wanted(cards()))
@@ -512,8 +524,16 @@ final class Stage {
         return chosen.filter { !$0.all.isEmpty && ($0.kind == .everything || !$0.cover.isEmpty) }
     }
 
+    /// Something else on the wall, that you can come back to.
+    func rebase(_ name: String, _ list: [Int]) { base = .album(name: name, list: list) }
+
+    /// These are gone, so they aren't in any list anymore. Or they came back.
+    func forget(_ gone: Set<Int>) { broken.formUnion(gone); self.gone = broken.count; everything.removeAll(where: gone.contains); menu.recount(everything); reindex() }
+    func recall(_ all: [Int]) { broken.subtract(all); gone = broken.count; everything = all; menu.recount(all); reindex() }
+    private func reindex() { Task { await getReady() } }
+
     /// The frog takes the photos back, and spits out the cards.
-    private func leave() {
+    func leave() {
         typed = ""; answers = nil; wanted = nil
         asking?.cancel()
         if calm || wall.isEmpty { wall.arrange([], in: area, scale: scale, wanted: nil); return showMenu() }
@@ -529,6 +549,7 @@ final class Stage {
         // Nothing is chosen until you move the pointer.
         isPointing = false
         frog.alert.goal = 0
+        if !wall.isEmpty, scene == .talk { wall.arrange([], in: area, scale: scale, wanted: nil) }
         frog.play(.spit)
         menu.height = box.isThere ? 0.36 : 0.44
         menu.floor = box.isThere ? perch.y - 60 - Deck.size.height - 56 : perch.y - 60
@@ -574,6 +595,9 @@ final class Stage {
         }
         if grip?.thing == .frog, grip?.isMoving == true { return }
         frog.ride(place(of: seat))
+        // It has its hands full, until you want something else.
+        if memories.isUp { if menu.selected != nil, now - memories.since > 1.5 { putAway() } else { return } }
+        if frog.isTurning { return }
         var next = Spot.label
         // On a card you made too, unless its head would stick out of the screen.
         let mine: Card? = if case .pin(let n) = seat { froggy.shelf.card(n) } else { nil }
@@ -639,6 +663,7 @@ final class Stage {
         // It may still be reading all the names.
         for _ in 0..<60 where search == nil && Saved.isThere { try? await Task.sleep(for: .milliseconds(200)) }
         guard let search else { return nil }
+        Growth.did(.searched)
         return await search(words).filter { !broken.contains($0) }
     }
 
@@ -650,6 +675,8 @@ final class Stage {
         let item = library.items[i], photos = library.photos
         return await Task.detached(priority: .userInitiated) { Decode.image(item, longest: 480, photos: photos) }.value
     }
+
+    func best(_ i: Int) async -> CGImage? { await picture(i) }
 
     /// Photos that were found outside get the whole wall.
     func showAll(_ found: [Int], called name: String) {
@@ -691,7 +718,7 @@ final class Stage {
     // MARK: Time
 
     /// Makes room for everything that was found.
-    private func grow() {
+    func grow() {
         let count = library.items.count
         guard count > looks.count else { return }
         looks += Array(repeating: Look(), count: count - looks.count)
@@ -736,7 +763,7 @@ final class Stage {
         frog.voice = heard?.voice ?? 0
 
         ride()
-        let hasMusic = music(dt), hasFroggy = froggyStep(dt)
+        let hasMusic = music(dt), hasMemory = stepMemory(dt), hasFroggy = froggyStep(dt) || hasMemory
         // The video under the pointer comes alive, on the wall and on the main menu.
         let pointed = scene == .menu ? menu.selected.flatMap { menu.cover($0) } : scene == .wall && preview.item == nil && !wall.isScrolling ? wall.pointer.flatMap(wall.item) : nil
         reel.point(at: calm ? nil : pointed.flatMap { library.items[$0].isVideo && (scene == .menu || (wall.frame(of: $0)?.width ?? 0) > 44) ? $0 : nil })
@@ -779,7 +806,7 @@ final class Stage {
 
         let before = frogCanvas.pixels, pose = frog.pose()
         frog.art.draw(pose, into: &frogCanvas)
-        isLively = wasMoving || wall.isMoving || flies.isBusy || label.isMoving || menu.isMoving || froggy.shelf.isMoving || isOpen || preview.isPlaying || reel.isPlaying || hasStripMoved || isTidy || grip != nil || songs.isOpen || deck.isMoving || show != nil || frog.isAloft || frog.isPlaying(.hop) || setup.pond.isLively || ![.home, .menu, .songs, .talk, .wall, .nothing, .setup].contains(scene)
+        isLively = wasMoving || hasMemory || frog.isTurning || Console.now != nil || preview.isDeveloping || wall.isMoving || flies.isBusy || label.isMoving || menu.isMoving || froggy.shelf.isMoving || isOpen || preview.isPlaying || reel.isPlaying || hasStripMoved || isTidy || grip != nil || songs.isOpen || deck.isMoving || show != nil || frog.isAloft || frog.isPlaying(.hop) || setup.pond.isLively || ![.home, .menu, .songs, .talk, .wall, .nothing, .setup].contains(scene)
         defer { isStale = false }
         return isStale || isLively || hasRippled || hasTurned || hasPlayed || hasMusic || hasFroggy || hasBackdrop || words != label.canvas.pixels || before != frogCanvas.pixels
     }
@@ -833,6 +860,9 @@ final class Stage {
             if box.isBusy, !box.isAllowed { return .words("macos wants your ok") }
             if let tip = deckTip ?? froggyTip { return .words(tip) }
             if let notice, now < notice.until { return .words(notice.text) }
+            if let g = Console.now { return .words(g.isOver ? "again?" : "go go go!") }
+            if memories.isUp { return .words(memories.name) }
+            if let line = dinner.line ?? updateLine ?? focus.line { return .words(line) }
             if let newsLine { return .words(newsLine) }
             if let n = jobs.working, let j = jobs.job(n), menu.selected == nil { return .words(jobs.doing.words.isEmpty ? "working on: \(j.name)" : "\(j.name): \(jobs.doing.words.prefix(34))") }
             return .words(menu.selected == nil ? tip : "ask me anything")
@@ -840,15 +870,20 @@ final class Stage {
         case .talk:
             if !typed.isEmpty { return .asked(typed.count > 64 ? "..." + typed.suffix(60) : typed, hint) }
             if let notice, now < notice.until { return .words(notice.text) }
+            if let g = Console.now { return .words(g.isOver ? "again?" : "go go go!") }
             if let c = talk.card, c.isKept, paper.isOpen, paper.isEmpty, !froggy.isBusy { return .words(c.canRenew || !c.isAllDone ? "tell me what to change" : "all done!") }
-            if paper.isOpen, paper.kind != .talk { return .words(paper.kind == .book ? "my notebook" : paper.kind == .settings ? (paper.hasMore ? "scroll for the rest" : "make me yours") : paper.kind == .tricks ? (froggy.tricks.all.isEmpty ? "show me something" : "what shall i do?") : paper.hasMore ? "scroll to read it all" : "nice to meet you") }
-            return .words(!froggy.requests.isEmpty ? "yes or no?" : froggy.isBusy ? "esc to stop me" : newsLine ?? "ask me anything")
+            if paper.isOpen, paper.kind != .talk { return .words(paper.has("swap-me") ? "do you want it?" : paper.kind == .book ? "my notebook" : paper.kind == .settings ? (paper.hasMore ? "scroll for the rest" : "make me yours") : paper.kind == .tricks ? (froggy.tricks.all.isEmpty ? "show me something" : "what shall i do?") : paper.hasMore ? "scroll to read it all" : "nice to meet you") }
+            return .words(!froggy.requests.isEmpty || dinner.isAsking || talk.wants != nil ? "yes or no?" : froggy.isBusy ? "esc to stop me" : newsLine ?? "ask me anything")
         case .leave: return .words("yum")
         case .burst: return .count(everything.count, everything.count == 1 ? "photo" : "photos")
         case .wall:
-            if let i = preview.item { return .words(short(name(i)), note: note(i)) }
+            if let i = preview.item {
+                if let line = studioLine(pointer.map(frog.contains) ?? false) { return line }
+                return .words(short(name(i)), note: note(i))
+            }
             if !typed.isEmpty { return .typed(typed, answers) }
             if let notice, now < notice.until { return .words(notice.text) }
+            if dinner.isOn { return dinnerLine(pointer.flatMap { frog.contains($0) || label.frame.contains($0) ? nil : wall.pointer.flatMap(wall.item) }) }
             if pointer.map(frog.contains) ?? false { return .words("main menu") }
             if let i = wall.pointer.flatMap(wall.item) { return .words(day(i), note: length(i)) }
             if case .album(let name, let list) = base { return .words(name, note: number(list.count)) }
@@ -865,7 +900,7 @@ final class Stage {
     private var tip: String {
         let tips = picked?.tips ?? [], n = Int(max(0, since - 3) / 4.5)
         guard brain.isThere else { return "find a photo" }
-        if n % 6 == 2 { return !froggy.notebook.hasYes ? "let me get to know you" : ["what's new in my downloads?", "make me a tiny game?", "what's the weather?", "what do you know about me?", "make me a card to count my coffees?", "what did i work on last week?", "tidy up my desktop?", Stage.teachTip][(froggy.tricks.all.isEmpty && n < 6 ? 7 : n / 6 + turn) % 8] }
+        if n % 6 == 2 { return !froggy.notebook.hasYes ? "let me get to know you" : ["what's new in my downloads?", "make me a tiny game?", "what's the weather?", "what do you know about me?", "make me a card to count my coffees?", "what did i work on last week?", "tidy up my desktop?", Stage.teachTip, "what's on today?", "make me a game?", "clean up my photos?", "focus with me?"][(froggy.tricks.all.isEmpty && n < 6 ? 7 : n / 6 + turn) % 12] }
         if box.isThere, n % 4 == 1 { return ["play a song?", "play one more time?", "play something slow?"][(n / 4 + turn) % 3] }
         return n % 2 == 0 || tips.isEmpty ? "ask me anything" : "\(tips[(n / 2 + turn * 3) % tips.count])?"
     }
@@ -878,12 +913,13 @@ final class Stage {
     func spoken(_ i: Int) -> String { (library.items[i].isVideo ? "Video, " : "Photo, ") + name(i) + ", " + day(i) }
     /// Called when there's something worth saying out loud.
     var say: (String) -> Void = { _ in }
+    private var sharing: (URL, CGRect) -> Void = { _, _ in }
     /// The frog in every app does the work that needs a mouse.
     var lend: ((JSON) async -> Wire.Answer)?
     /// And it's the one that watches along when you show it something.
     var watch: ((String) -> Void)?
 
-    private func name(_ i: Int) -> String {
+    func name(_ i: Int) -> String {
         let item = library.items[i]
         if !item.name.isEmpty { return item.name.lowercased() }
         if let names, names.item == i { return names.text }
@@ -956,6 +992,7 @@ final class Stage {
     func press(at p: CGPoint) -> Bool {
         if grip != nil { release() }
         pointer = p
+        quitGame(at: p, onDesk: scene == .menu)
         guard let thing = thing(at: p) else { return false }
         let middle: CGPoint = switch thing { case .card(let n): CGPoint(x: menu.frame(n).midX, y: menu.frame(n).midY); case .deck: deck.place; case .frog: frog.ground; case .label: label.middle; case .book: book.place; case .hat: hat.place; case .cog: cog.place; case .pin(let n): froggy.shelf.card(n).map(froggy.shelf.place) ?? p; default: p }
         grip = Grip(thing: thing, start: p, offset: CGSize(width: middle.x - p.x, height: middle.y - p.y), angle: deck.turn(p))
@@ -1076,12 +1113,16 @@ final class Stage {
 
     func click(at p: CGPoint) {
         pointer = p
+        quitGame(at: p, onDesk: scene == .menu)
+        if scene == .menu, memoryFrame.contains(p) || memories.isUp && (frog.contains(p) || label.frame.contains(p)) { return openMemory() }
         switch scene {
         case .enter, .home, .nothing:
             if frog.contains(p) || label.frame.contains(p) { hunt() }
         case .songs where songs.cover(at: p) != nil: pick(songs.cover(at: p)!)
         case .menu, .songs:
             switch thing(at: p) {
+            case .frog where updater.news != nil, .label where updater.news != nil: askUpdate()
+            case .frog where focus.isOn, .label where focus.isOn: pokeFocus()
             case .frog where newsLine != nil, .label where newsLine != nil: showNews()
             case .frog: if case .card(let n) = seat { choose(n) } else { frog.play(.croak); sounds.croak() }
             case .label: if case .words("let me get to know you", _) = label.text { showTerms() } else if case .words(Stage.teachTip, _) = label.text { showTricks() } else if box.isThere { ask("play ") }
@@ -1099,7 +1140,11 @@ final class Stage {
         case .setup: clickSetup(p)
         case .wall:
             if preview.item != nil {
-                if label.frame.contains(p) { reveal() } else if preview.isMovie, preview.contains(p) || preview.strip.frame.insetBy(dx: -20, dy: -60).contains(p) { playOrPause() } else { shut() }
+                if !preview.isMovie, frog.contains(p) { pixelate() } else if isDeveloped, label.frame.contains(p) { keepPrint() } else if label.frame.contains(p) { reveal() } else if preview.isMovie, preview.contains(p) || preview.strip.frame.insetBy(dx: -20, dy: -60).contains(p) { playOrPause() } else { shut() }
+            } else if dinner.isOn, frog.contains(p) || label.frame.contains(p) {
+                askToEat()
+            } else if dinner.isOn, let i = wall.item(at: p) {
+                spare(i)
             } else if frog.contains(p) {
                 leave()
             } else if label.frame.contains(p) {
@@ -1116,12 +1161,13 @@ final class Stage {
         frog.hop(height: 14)
         preview.open(i, from: tile, playing: reel.take(i))
         sounds.open(looks[i].ink)
+        Growth.did(.opened)
         say(spoken(i))
         for n in [1, -1] { if let next = neighbour(of: i, n) { preview.load(next) } }
     }
 
     /// Back to its tile.
-    private func shut() {
+    func shut() {
         guard let i = preview.item else { return }
         preview.close()
         sounds.close(looks[i].ink)
@@ -1208,7 +1254,10 @@ final class Stage {
             // "pla" could still become "play".
             if !now { try? await Task.sleep(for: .milliseconds(isMaybeMusic(text) || Stage.isMaybeForFrog(text) ? 900 : 140)) }
             if !Task.isCancelled, scene == .wall, deck.isOpen { turnToPhotos() }
+            // Right after it opens it's still reading all the names. Then the answer comes a moment later.
+            while search == nil, !Task.isCancelled, typed == text { try? await Task.sleep(for: .milliseconds(80)) }
             guard !Task.isCancelled, let answer = await search?(text), !Task.isCancelled, typed == text else { return }
+            if text.count > 3, !answer.isEmpty { Growth.did(.searched) }
             let good = answer.filter { !broken.contains($0) }, isFirst = wall.isEmpty
             answers = good.count
             wall.arrange(good, in: area, scale: scale, wanted: nil)
@@ -1232,8 +1281,12 @@ final class Stage {
 
     func leaveSongsQuietly() { isLooking4Songs = false; frog.stop(.listen); foundFor = nil; songs.close() }
 
+    /// You let go of a key. Only games care.
+    func keyUp(_ code: UInt16, _ text: String) { Console.now?.up(code, text) }
+
     /// True if the key meant something.
-    func key(_ code: UInt16, _ text: String, shift: Bool = false) -> Bool {
+    func key(_ code: UInt16, _ text: String, shift: Bool = false, again: Bool = false) -> Bool {
+        if let g = Console.now { _ = g.down(code, text, again: again); return true }
         switch (code, scene) {
         case (36, .home), (49, .home), (76, .home), (36, .enter), (49, .enter): hunt()
         case (123, .menu), (124, .menu):
@@ -1277,6 +1330,7 @@ final class Stage {
                 preview.isMuted.toggle()
                 notice = (preview.isMuted ? "sound off" : "sound on", now + 1.4)
             case _ where preview.isMovie && (text == "," || text == "."): preview.nudge(text == "." ? 1 : -1)
+            case _ where text == "p" && !preview.isMovie: pixelate()
             case 53, 49, 36, 76, 51: shut()
             default: return false
             }
@@ -1312,6 +1366,16 @@ final class Stage {
         pointer = CGPoint(x: c.x, y: c.y - wall.scroll)
         say(spoken(wall.order[slot]))
     }
+
+    // MARK: What you can ask for
+
+    /// The window knows how to do this.
+    var onShare: (URL, CGRect) -> Void { get { sharing } set { sharing = newValue } }
+    func share(_ file: URL, _ from: CGRect) { onShare(file, from) }
+
+    func tidyPhotos() { lookForDoubles() }
+    func showMemory() { if memories.isThere { openMemory() } else { Task { await findMemory(); openMemory() } } }
+    func openBooth() { if preview.item != nil { pixelate() } else { if scene == .talk { leaveTalk() }; mention("open a photo, and then click me", for: 6) } }
 
     /// The photo that is open, or the one under the pointer.
     var current: Item? { (preview.item ?? wall.pointer.flatMap(wall.item)).map { library.items[$0] } }
@@ -1365,11 +1429,27 @@ final class Stage {
             pen.quads(pictures) { flies.write(to: $0, frog: frog, inFront: false) }
             pen.quads(pictures) { trance.write(to: $0, inFront: false) }
             pen.quads(pictures) { notes.write(to: $0) }
+            drawMemory(pen)
             pen.canvas(frogCanvas, id: 1, at: frog.screen(.zero, frog.pose()), pixel: frog.size)
             drawLimbs(pen)
             pen.quads(pictures) { flies.write(to: $0, frog: frog, inFront: true) }
             pen.quads(pictures) { trance.write(to: $0, inFront: true) }
             trance.drawWords(pen)
+        }
+    }
+
+    /// A photo with a white edge, right above its hands.
+    private func drawMemory(_ pen: Renderer.Pen) {
+        let f = memoryFrame
+        guard f.width > 4 else { return }
+        let i = memories.cover, k = memories.up.value, r = CGRect(x: f.minX + 8 * k, y: f.minY + 8 * k, width: f.width - 16 * k, height: f.height - 26 * k)
+        pen.quads(pictures) { out in
+            out[0] = Quad(x: Float(f.midX), y: Float(f.midY), width: Float(f.width), height: Float(f.height), color: Color.packed(Style.paper))
+            var q = Quad(x: Float(r.midX), y: Float(r.midY), width: Float(r.width), height: Float(r.height), color: Color.packed(Style.inks[looks[i].ink]), average: looks[i].average)
+            q.aspect = looks[i].aspect
+            if wall.hasPicture(i) { q.detail = 1; q.cell = UInt32(i); (q.sharp, q.sharpness) = sharp(i, Float(max(r.width, r.height) * scale)) }
+            out[1] = q
+            return 2
         }
     }
 

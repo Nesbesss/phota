@@ -19,6 +19,7 @@ extension Host {
             guard await froggy.ask4("may i open \(new.count == 1 ? "this page" : "these pages") when i do this?", trick.name, new.prefix(6).joined(separator: "\n")) else { return .no("The user said no to that. Learn it without those pages.") }
         }
         tricks.add(trick, replacing: old)
+        Growth.did(.learned)
         // A better way it found while it was busy with it. You don't have to do anything for that.
         guard talk.trick == nil else { return .said("Saved. Next time you do it this way.") }
         talk.learned = trick.id
@@ -141,6 +142,7 @@ extension Host {
     /// What happens when you press return, if it's about a trick.
     func trickHint(_ words: String) -> String? {
         if Mind.isPage(words) { return "return: settings" }
+        if let c = Command(words), c != .wakeUp || focus.isOn { return "return: " + c.promise }
         guard froggy.notebook.hasYes else { return nil }
         if let t = tricks.called(words)?.trick { return "return: " + t.name }
         return Tricks.isShowing(words) != nil ? "return: watch me" : Tricks.isPage(words) ? "return: my tricks" : nil

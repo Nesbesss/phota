@@ -5,8 +5,8 @@ options:
 settings:
   base:
     PRODUCT_BUNDLE_IDENTIFIER: app.phota.mac
-    MARKETING_VERSION: "0.1"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.2"
+    CURRENT_PROJECT_VERSION: "2"
     SWIFT_VERSION: "6.0"
     SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
     SWIFT_APPROACHABLE_CONCURRENCY: YES
@@ -50,6 +50,7 @@ targets:
         LSApplicationCategoryType: public.app-category.photography
         NSPhotoLibraryUsageDescription: The frog looks through your Photos library and shows what it finds. Your photos stay on your Mac.
         NSAppleEventsUsageDescription: The frog plays, pauses and skips songs in your music app when you ask it to. You don't have to log in anywhere.
+        NSCalendarsFullAccessUsageDescription: The frog shows your day on a card, croaks before something starts, and answers when you ask about your plans. It only adds something after you said yes.
         NSMicrophoneUsageDescription: The frog listens while you hold its key, and only then. What you say is turned into words on this Mac.
         NSSpeechRecognitionUsageDescription: The frog turns what you say into words, on this Mac.
         NSDesktopFolderUsageDescription: The frog finds your photos and files here. Photos stay on your Mac. Froggy agent only reads your files after you said yes.
